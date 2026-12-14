@@ -552,9 +552,19 @@ def test_api_key_source_only_from_the_init_event():
     assert cli_agents.claude_api_key_source(
         {"type": "system", "subtype": "init", "apiKeySource": 3}) is None
     assert cli_agents.claude_api_key_source("not an event") is None
-    # Any other dict: it can't tell.
-    assert cli_agents.claude_uses_api_key({"type": "assistant", "apiKeySource": "x"}) is None
-    assert cli_agents.claude_uses_api_key({}) is None
+    # Any other dict: refused, so the wrong event can't read as "go ahead".
+    for event in ({"type": "assistant", "apiKeySource": "x"}, {},
+                  {"type": "system", "subtype": "status"}):
+        with pytest.raises(ValueError):
+            cli_agents.claude_uses_api_key(event)
+
+
+@pytest.mark.parametrize("value", [3, True, ["ANTHROPIC_API_KEY"], {"name": "x"}])
+def test_an_api_key_source_that_isnt_a_string_counts_as_a_key(value):
+    event = {"type": "system", "subtype": "init", "apiKeySource": value}
+    assert cli_agents.claude_uses_api_key(event) is True
+    if not isinstance(value, dict):
+        assert cli_agents.claude_uses_api_key(value) is True
 
 
 @pytest.mark.parametrize("token,off", [
@@ -774,6 +784,87 @@ def test_kill_and_close_from_two_threads():
         finally:
             process.kill()
             process.wait(10)
+
+
+def test_a_kill_during_close_waits_and_then_does_nothing(monkeypatch):
+    """close() holds the lock while it ends the tree (slowed down here), so a kill() from
+    another thread waits for it and then finds the tree closed: no TerminateJobObject, no
+    taskkill, no second group kill. Without the lock, or with the job cleared only after it
+    was closed (as The Chat Place's was), the kill would go through."""
+    import threading
+    tree = cli_agents.ProcessTree()
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                               **tree.popen_kwargs())
+    calls, finished = [], {}
+    closing = threading.Event()
+    try:
+        tree.attach(process)
+
+        def slow_end(real):
+            def end(value):
+                calls.append(("close", threading.current_thread().name))
+                closing.set()
+                time.sleep(0.5)
+                real(value)
+            return end
+
+        if sys.platform == "win32":
+            real_kernel = cli_agents._kernel32()
+            monkeypatch.setattr(cli_agents, "_close_handle",
+                                slow_end(lambda job: real_kernel.CloseHandle(job)))
+
+            class Kernel:
+                def TerminateJobObject(self, job, code):
+                    calls.append(("TerminateJobObject", threading.current_thread().name))
+                    return True
+            monkeypatch.setattr(cli_agents, "_kernel32", lambda: Kernel())
+        else:
+            def record_group(pid):
+                calls.append(("group", threading.current_thread().name))
+            monkeypatch.setattr(cli_agents, "_kill_group", slow_end(record_group))
+        monkeypatch.setattr(cli_agents.subprocess, "run",
+                            lambda *a, **k: calls.append(("taskkill", "")))
+
+        def close():
+            tree.close()
+            finished["close"] = time.monotonic()
+
+        closer = threading.Thread(target=close, name="closer")
+        closer.start()
+        assert closing.wait(5)
+        tree.kill()
+        finished["kill"] = time.monotonic()
+        closer.join(10)
+        assert calls == [("close", "closer")]
+        assert finished["kill"] >= finished["close"]
+    finally:
+        process.kill()
+        process.wait(10)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX")
+def test_close_after_the_child_is_reaped_signals_nothing(monkeypatch):
+    """Once Popen has reaped the child, its id (the group's) may belong to someone else."""
+    tree = cli_agents.ProcessTree()
+    process = subprocess.Popen([sys.executable, "-c", "pass"], **tree.popen_kwargs())
+    tree.attach(process)
+    process.wait(10)
+    sent = []
+    monkeypatch.setattr(cli_agents.os, "killpg", lambda pid, sig: sent.append((pid, sig)))
+    tree.kill()
+    tree.close()
+    assert sent == []
+    # Before it's reaped, close does kill the group.
+    tree = cli_agents.ProcessTree()
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                               **tree.popen_kwargs())
+    try:
+        tree.attach(process)
+        tree.close()
+        assert [pid for pid, _ in sent] == [process.pid]
+    finally:
+        process.kill()
+        process.wait(10)
 
 
 def test_popen_arguments_for_this_system():

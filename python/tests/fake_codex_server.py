@@ -146,4 +146,11 @@ for line in sys.stdin:
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         emit({"id": request["id"], "result": {"grandchild": child.pid}})
         continue
+    if mode == "escaped":
+        # A descendant that leaves the process group (POSIX), still holding this stdout.
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                 start_new_session=True)
+        emit({"id": request["id"], "result": {"escaped": child.pid}})
+        continue
     emit({"id": request["id"], "result": {"echo": params}})

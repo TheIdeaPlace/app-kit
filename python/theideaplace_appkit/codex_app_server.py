@@ -180,7 +180,10 @@ class CodexAppServer:
     Requests from several threads are matched to their answers by id. ``timeout`` bounds the
     handshake and each request; ``cancel``, a ``threading.Event``, ends a wait at once
     (handshake included) and closes the connection, so an app that's quitting doesn't wait.
-    ``close`` never raises: a cleanup that failed shows in ``cleanup_failed``. ``start``
+    ``close`` never raises: a cleanup that failed shows in ``cleanup_failed``. Ending the
+    process usually takes a moment, but ``close``, and a cancel (which closes), can take up to
+    about 45 seconds in the worst case (``CLOSE_SECONDS`` plus joining the two threads), so
+    call them, like the requests, off a UI thread. ``start``
     (``start_app_server`` by default) is for tests: it's called with ``executable`` and
     returns an object with ``stdin``, ``stdout`` and ``close()``.
 
@@ -236,8 +239,8 @@ class CodexAppServer:
 
     @property
     def cleanup_failed(self) -> bool:
-        """True once ``close`` (or a lost connection) couldn't confirm the process and its
-        pipes were cleaned up in ``CLOSE_SECONDS``, or cleanup raised."""
+        """True once cleanup raised, or ``close`` waited ``CLOSE_SECONDS`` and the process
+        was still running."""
         return self._cleanup_failed
 
     def __enter__(self):
@@ -260,11 +263,22 @@ class CodexAppServer:
         raises; see ``cleanup_failed``. Safe to call more than once and from several
         threads; a second call returns once the first's cleanup is done."""
         self._fail("Codex connection closed")
-        if not self._cleanup_done.wait(CLOSE_SECONDS):
+        if not self._cleanup_done.wait(CLOSE_SECONDS) and self._still_running():
+            # Another thread's cleanup is still going and the process hasn't ended. If it
+            # has ended, a slow cleanup elsewhere isn't a failure; that thread reports its own.
             self._cleanup_failed = True
         for thread in (self._reader, self._writer):
             if thread.is_alive() and thread is not threading.current_thread():
                 thread.join(WAIT_SECONDS)
+
+    def _still_running(self) -> bool:
+        """Whether the app-server may still be running: True unless its ``Popen`` says it
+        ended (or there's no ``Popen`` to ask)."""
+        process = getattr(self._process, "process", None)
+        try:
+            return process is None or process.poll() is None
+        except Exception:  # noqa: BLE001
+            return True
 
     # -- the wire --
 
@@ -473,8 +487,10 @@ def check_account(executable: Optional[str] = None, *, timeout: float = 20.0,
                   connection_factory=None) -> CodexAccount:
     """Start the app-server, send ``account/read`` with ``{"refreshToken": true}``, close it,
     and say how Codex is signed in. The answer stands even if cleanup then fails.
-    ``executable`` defaults to ``find_codex()``; ``cancel`` ends the check at once, as
-    ``FAILED``. ``connection_factory`` (``CodexAppServer`` by default) is for tests.
+    ``executable`` defaults to ``find_codex()``; ``cancel`` ends the check, as ``FAILED``.
+    The check, a cancel and the close after it can each take up to about 45 seconds in the
+    worst case, so run this off a UI thread. ``connection_factory`` (``CodexAppServer`` by
+    default) is for tests.
 
     From The Chat Place's ``codex_signin.check``."""
     executable = executable or find_codex()
@@ -587,8 +603,10 @@ def list_models(executable: Optional[str] = None, *, include_hidden: bool = Fals
                 connection_factory=None) -> Tuple[CodexModel, ...]:
     """Start the app-server, read every model with ``read_models``, and close it; the list
     stands even if cleanup then fails. Raises OSError when Codex isn't found, and
-    CodexRpcError when it fails, times out or is cancelled with ``cancel``. ``executable``
-    defaults to ``find_codex()``; ``connection_factory`` is for tests."""
+    CodexRpcError when it fails, times out or is cancelled with ``cancel``. A cancel and the
+    close after it can take up to about 45 seconds in the worst case, so run this off a UI
+    thread. ``executable`` defaults to ``find_codex()``; ``connection_factory`` is for
+    tests."""
     executable = executable or find_codex()
     if not executable:
         raise OSError("Codex isn't installed, or isn't a native program.")

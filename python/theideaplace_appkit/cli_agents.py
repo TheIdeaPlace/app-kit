@@ -578,14 +578,15 @@ def claude_token_problem_source(account) -> Optional[str]:
     return source if isinstance(source, str) else repr(source)
 
 
-def claude_uses_api_key(source) -> Optional[bool]:
+def claude_uses_api_key(source) -> bool:
     """Whether Claude Code is about to run off the subscription, so a run should be stopped
     before a message is sent.
 
-    Given an ``apiKeySource`` string (or None), True for anything but "none", "" or missing.
-    Given a whole ``system/init`` event, True when its ``apiKeySource`` says so or its
-    ``tokenSource`` isn't the subscription (``claude_token_problem_source``). Given any other
-    dict, None: it can't tell.
+    Given an ``apiKeySource`` (or None), True for anything but "none", "" or missing; a value
+    that isn't a string counts as a key. Given a whole ``system/init`` event, True when its
+    ``apiKeySource`` says so or its ``tokenSource`` isn't the subscription
+    (``claude_token_problem_source``). Any other dict raises ValueError, so passing the wrong
+    event can't read as "go ahead".
 
     This catches only what the init event shows. ``claude_child_environment`` removes
     billing variables from the child's environment, but it can't reach settings files: an
@@ -596,8 +597,8 @@ def claude_uses_api_key(source) -> Optional[bool]:
     ``billing.token_problem_source``."""
     if isinstance(source, dict):
         if not _is_init_event(source):
-            return None
-        return (not _no_source(claude_api_key_source(source))
+            raise ValueError("Not a system/init event")
+        return (not _no_source(source.get("apiKeySource"))
                 or claude_token_problem_source(source) is not None)
     return not _no_source(source)
 
@@ -689,10 +690,17 @@ class ProcessTree:
     resumed, and ``kill`` falls back to ``taskkill /T /F``.
 
     Elsewhere the child gets its own process group. ``kill`` sends the group SIGKILL, and so
-    does ``close``, to match the job's kill-on-close. The limit on macOS and Linux: a
-    descendant that leaves the group (``setsid``, ``setpgid``, a daemon that double-forks)
-    isn't reached, and if it still holds the child's stdout, a reader of that pipe doesn't
-    see it end. ``codex_app_server`` allows for that by not waiting on its reader forever.
+    does ``close``, to match the job's kill-on-close, but only while the attached ``Popen``
+    hasn't reaped the child (its ``returncode`` is None): until then the child's id, which is
+    the group's, can't belong to anyone else. Once it has been reaped the id may be reused by
+    an unrelated group leader, so nothing is sent; to sweep up what a child left running,
+    call ``kill`` or ``close`` before ``wait``. The window that remains is another thread
+    reaping the child between that check and the signal.
+
+    The limits on macOS and Linux: a descendant that leaves the group (``setsid``,
+    ``setpgid``, a daemon that double-forks) isn't reached, and if it still holds the child's
+    stdout, a reader of that pipe doesn't see it end. ``codex_app_server`` allows for that by
+    not waiting on its reader forever.
 
     ``close`` is final: after it, ``kill`` and ``close`` do nothing, so a process id that may
     have been reused is never signalled. ``kill`` and ``close`` may be called from different
@@ -708,7 +716,8 @@ class ProcessTree:
         tree.close()   # always, when done
 
     From The Chat Place's ``platform_paths.ProcessTree``, with a lock, ``close`` being final,
-    a group kill on ``close`` outside Windows, and a time limit on ``taskkill``."""
+    a group kill on ``close`` outside Windows, no group kill once the child is reaped, and a
+    time limit on ``taskkill``."""
 
     def __init__(self) -> None:
         import threading
@@ -717,6 +726,12 @@ class ProcessTree:
         self._closed = False
         self._job = None
         self._pid: Optional[int] = None
+        self._process = None
+
+    def _group_still_ours(self) -> bool:
+        """Outside Windows: whether the child hasn't been reaped, so its id (the group's)
+        can't have been reused."""
+        return getattr(self._process, "returncode", None) is None
 
     @staticmethod
     def popen_kwargs() -> dict:
@@ -736,6 +751,7 @@ class ProcessTree:
             if self._closed:
                 raise OSError("This process tree is closed.")
             self._pid = pid if isinstance(pid, int) else None
+            self._process = process
             if sys.platform != "win32" or self._pid is None or handle is None:
                 return
             try:
@@ -767,7 +783,8 @@ class ProcessTree:
                 except (OSError, subprocess.SubprocessError):
                     pass
                 return
-            _kill_group(self._pid)
+            if self._group_still_ours():
+                _kill_group(self._pid)
 
     def members(self) -> frozenset:
         """The processes in this tree now, as far as can be told: the job's on Windows,
@@ -780,17 +797,19 @@ class ProcessTree:
     def close(self) -> None:
         """End anything still in the tree and let go of it: closing the job (whose
         KILL_ON_JOB_CLOSE ends what's in it) on Windows, a SIGKILL to the process group
-        elsewhere. On Windows without a job, nothing is killed here: ``taskkill`` by process
-        id could reach a process that took a finished child's id. Safe to call twice."""
+        elsewhere while the child hasn't been reaped. On Windows without a job, nothing is
+        killed here: ``taskkill`` by process id could reach a process that took a finished
+        child's id. Safe to call twice."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             job, pid = self._job, self._pid
-            self._job = self._pid = None
+            ours = self._group_still_ours()
+            self._job = self._pid = self._process = None
             if job is not None:
                 _close_handle(job)
-            elif pid is not None and sys.platform != "win32":
+            elif pid is not None and sys.platform != "win32" and ours:
                 _kill_group(pid)
 
 

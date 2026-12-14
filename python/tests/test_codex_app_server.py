@@ -169,6 +169,32 @@ def test_a_hung_handshake_times_out_and_ends_the_process(server):
     assert _ended(owned[0])
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="a Windows job holds every descendant; none can escape the tree")
+def test_close_doesnt_hang_on_a_descendant_that_escaped_the_tree(server):
+    """A descendant that left the process group still holds the server's stdout, so the
+    reader never sees it end. close() waits a bounded time for the reader and leaves stdout
+    alone rather than block on the reader's lock. (stdin has the same pattern, but blocks
+    the writer only with more than a pipe's buffer, about 64 KB, queued.)"""
+    import os
+    import signal
+    start, owned = server
+    connection = CodexAppServer(start=start)
+    escaped = connection.request("config/read", {"mode": "escaped"})["escaped"]
+    try:
+        began = time.monotonic()
+        connection.close()
+        assert time.monotonic() - began < 15
+        assert owned[0].process.poll() is not None
+        assert connection._reader.is_alive()  # still blocked, as the test means it to be
+        assert not owned[0].stdout.closed
+    finally:
+        os.kill(escaped, signal.SIGKILL)
+        connection._reader.join(10)
+        owned[0].stdout.close()
+    assert not connection._reader.is_alive()
+
+
 def test_a_bad_timeout_is_refused():
     with pytest.raises(ValueError):
         CodexAppServer(timeout=0, start=lambda executable: pytest.fail("started"))
