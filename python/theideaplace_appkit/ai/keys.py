@@ -6,8 +6,11 @@
    ``OLLAMA_API_KEY``);
 2. the app's ``SecretStore``, under the entry name in ``STORE_ENTRIES``;
 3. each of ``extra_sources`` in turn: callables the app passes for its own places, such as a
-   settings file or an old key file. Each is called with the provider's name and returns a key
-   or None. Give one as a ``(label, callable)`` pair to have ``key_source`` name it.
+   settings file or an old key file. Each is called with one argument, this module's name for
+   the provider ("anthropic", "openai" or "ollama-cloud", never an alias), and returns a key or
+   None. A source keyed by Image Description Toolkit's names ("claude", "ollama.com") can look
+   them up in ``STORE_ENTRIES``. Give one as a ``(label, callable)`` pair to have
+   ``key_source`` name it.
 
 Providers:
 

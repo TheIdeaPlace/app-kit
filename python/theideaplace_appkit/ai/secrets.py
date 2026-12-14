@@ -24,7 +24,6 @@ its keys before, so that app can move a key into Credential Manager the first ti
 """
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -124,12 +123,15 @@ class SecretStore:
             return None
 
     def has(self, name: str) -> bool:
-        """Whether a secret is kept under ``name``, without reading it where that's possible:
-        on a Mac, reading can raise a Keychain prompt, and checking doesn't."""
+        """Whether a secret is kept under ``name``, without reading it where that's possible, so
+        a settings window can ask: on a Mac reading can raise a Keychain prompt, and on Linux
+        an unlock prompt, and checking doesn't. On Linux it gives up after 5 seconds."""
         _check_name("name", name)
         try:
             if self.platform == "darwin":
                 return _mac_has(self.app_name, name)
+            if self.platform != "win32":
+                return _linux_has(self.app_name, name)
             return self.load(name) is not None
         except Exception:  # noqa: BLE001
             return False
@@ -211,11 +213,18 @@ def _win_api():
     return ctypes, advapi, CREDENTIAL
 
 
-def _decode_blob(blob: bytes) -> str:
-    """A credential's bytes as text. Written as UTF-16LE (the cmdkey and PowerShell
-    convention, and what Image Description Toolkit writes); a key added by hand with another
-    tool may be UTF-8. ASCII in UTF-16LE always has zero bytes, and UTF-8 never does."""
-    if b"\x00" in blob and len(blob) % 2 == 0:
+#: The Comment app-kit writes on its credentials: the blob is UTF-16LE, for certain. Image
+#: Description Toolkit's reader ignores the comment.
+_UTF16_MARK = "utf-16le"
+
+
+def _decode_blob(blob: bytes, comment: Optional[str] = None) -> str:
+    """A credential's bytes as text. app-kit marks what it writes (``_UTF16_MARK``), and those
+    are always UTF-16LE. An unmarked one is guessed: Image Description Toolkit wrote UTF-16LE
+    (the cmdkey and PowerShell convention), and a key added by hand with another tool may be
+    UTF-8. ASCII in UTF-16LE always has zero bytes, and UTF-8 never does; text with no ASCII in
+    it can't be told apart, which is why app-kit marks its own."""
+    if comment == _UTF16_MARK or (b"\x00" in blob and len(blob) % 2 == 0):
         return blob.decode("utf-16-le")
     try:
         return blob.decode("utf-8")
@@ -230,10 +239,14 @@ def _win_read(target: str) -> Optional[str]:
         return None
     try:
         cred = pointer.contents
-        blob = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize)
+        size = cred.CredentialBlobSize
+        blob = ctypes.string_at(cred.CredentialBlob, size)
+        comment = cred.Comment
+        if size:
+            ctypes.memset(cred.CredentialBlob, 0, size)
     finally:
         advapi.CredFree(pointer)
-    return _decode_blob(blob) or None
+    return _decode_blob(blob, comment) or None
 
 
 def _win_write(target: str, user_name: str, value: str) -> None:
@@ -249,6 +262,7 @@ def _win_write(target: str, user_name: str, value: str) -> None:
     cred.CredentialBlob = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte))
     cred.Persist = _CRED_PERSIST_LOCAL_MACHINE
     cred.UserName = user_name
+    cred.Comment = _UTF16_MARK
     try:
         if not advapi.CredWriteW(ctypes.byref(cred), 0):
             raise SecretStoreError(f"Credential Manager didn't keep it "
@@ -300,6 +314,8 @@ def _dpapi(data: bytes, protect: bool) -> bytes:
         try:
             return ctypes.string_at(result.pbData, result.cbData)
         finally:
+            if result.cbData:
+                ctypes.memset(result.pbData, 0, result.cbData)
             kernel32.LocalFree(result.pbData)
     finally:
         ctypes.memset(buffer, 0, len(data))
@@ -371,6 +387,8 @@ def _mac_read(service: str, account: str) -> Optional[str]:
     try:
         return ctypes.string_at(data, length.value).decode("utf-8") or None
     finally:
+        if data and length.value:
+            ctypes.memset(data, 0, length.value)
         security.SecKeychainItemFreeContent(None, data)
         core.CFRelease(item)
 
@@ -433,10 +451,11 @@ def _secret_tool(args, data: Optional[bytes] = None, timeout: float = 30):
     if not tool:
         raise SecretStoreError("secret-tool isn't installed (it's in the libsecret-tools "
                                "package).")
+    # The person's own locale: secret-tool reads --label in it, so forcing C would refuse a
+    # label that isn't ASCII ("Café").
     try:
         return subprocess.run([tool, *args], input=data if data is not None else b"",
-                              capture_output=True, timeout=timeout,
-                              env={**os.environ, "LC_ALL": "C"})
+                              capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SecretStoreError(f"secret-tool didn't run: {type(exc).__name__}") from None
 
@@ -446,26 +465,49 @@ def _stderr(done) -> str:
         f"exit code {done.returncode}"
 
 
+#: Long enough for the person to answer a keyring unlock prompt, so a slow unlock isn't taken
+#: for "no secret".
+_UNLOCK_TIMEOUT = 120
+
+
 def _linux_write(service: str, account: str, value: str) -> None:
     done = _secret_tool(["store", "--label", f"{service}: {account}",
                          "service", service, "account", account], value.encode("utf-8"),
-                        timeout=120)  # time for the person to answer an unlock prompt
+                        timeout=_UNLOCK_TIMEOUT)
     if done.returncode != 0:
         raise SecretStoreError(f"secret-tool didn't keep it: {_stderr(done)}")
 
 
 def _linux_read(service: str, account: str) -> Optional[str]:
-    done = _secret_tool(["lookup", "service", service, "account", account])
-    if done.returncode != 0 or not done.stdout:
+    """None when nothing is kept (secret-tool exits 1 and says nothing); raises when it
+    fails with a message, or gives up waiting."""
+    done = _secret_tool(["lookup", "service", service, "account", account],
+                        timeout=_UNLOCK_TIMEOUT)
+    if done.returncode != 0:
+        if done.stderr and done.stderr.strip():
+            raise SecretStoreError(f"secret-tool didn't read it: {_stderr(done)}")
         return None
     return done.stdout.decode("utf-8") or None
 
 
+def _linux_search(service: str, account: str, timeout: float) -> bool:
+    """Whether an item exists, from ``secret-tool search`` without --unlock, so it never
+    raises an unlock prompt. Its output is only checked for being there, never kept: for an
+    unlocked item it includes the secret. Raises when the search itself fails."""
+    done = _secret_tool(["search", "service", service, "account", account], timeout=timeout)
+    if done.returncode != 0:
+        raise SecretStoreError(f"secret-tool couldn't search: {_stderr(done)}")
+    return bool((done.stdout or b"").strip() or (done.stderr or b"").strip())
+
+
+def _linux_has(service: str, account: str) -> bool:
+    return _linux_search(service, account, timeout=5)
+
+
 def _linux_delete(service: str, account: str) -> bool:
-    found = _secret_tool(["lookup", "service", service, "account", account])
-    if found.returncode != 0 or not found.stdout:
-        return False
-    done = _secret_tool(["clear", "service", service, "account", account])
+    existed = _linux_search(service, account, timeout=30)
+    done = _secret_tool(["clear", "service", service, "account", account],
+                        timeout=_UNLOCK_TIMEOUT)
     if done.returncode != 0:
         raise SecretStoreError(f"secret-tool didn't forget it: {_stderr(done)}")
-    return True
+    return existed

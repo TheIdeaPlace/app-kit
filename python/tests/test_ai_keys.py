@@ -98,6 +98,25 @@ def test_extra_sources_in_order_and_given_the_canonical_name():
     assert seen == ["anthropic", "anthropic"]
 
 
+@pytest.mark.parametrize("asked_for, config_key", [("claude", "claude"),
+                                                   ("anthropic", "claude"),
+                                                   ("ollama.com", "ollama.com"),
+                                                   ("ollama-cloud", "ollama.com"),
+                                                   ("openai", "openai")])
+def test_a_source_keyed_by_image_description_toolkits_names(asked_for, config_key):
+    """Sources get the canonical name; IDT's config file is keyed "claude" and "ollama.com",
+    which STORE_ENTRIES gives."""
+    config = {config_key: "from-config"}
+    seen = []
+
+    def idt_config(provider):
+        seen.append(provider)
+        return config.get(keys.STORE_ENTRIES[provider])
+
+    assert keys.resolve_api_key(asked_for, None, [idt_config]) == "from-config"
+    assert seen == [keys.canonical(asked_for)]
+
+
 def test_extra_source_labels():
     sources = [("config file", lambda p: None), ("legacy file", lambda p: "k")]
     assert keys.key_source("openai", None, sources) == "legacy file"

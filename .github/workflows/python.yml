@@ -40,21 +40,31 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install
         run: python -m pip install pytest cryptography "./python[gallery]"
+      # The wheel carries ai/prices.json (package data), or an installed app can't price.
+      - name: The wheel has its data files
+        if: matrix.python == '3.12'
+        shell: bash
+        run: |
+          python -m pip wheel --no-deps -q -w "$RUNNER_TEMP/wheel" ./python
+          python -c "import sys, zipfile, glob; names = zipfile.ZipFile(glob.glob(sys.argv[1] + '/*.whl')[0]).namelist(); missing = [n for n in ('theideaplace_appkit/ai/prices.json', 'theideaplace_appkit/apps.json') if n not in names]; sys.exit('missing from the wheel: ' + ', '.join(missing) if missing else 0)" "$RUNNER_TEMP/wheel"
       # ai.secrets' round trip runs against each system's real store. On Linux that's the
       # Secret Service: secret-tool, and gnome-keyring under a D-Bus session of its own.
       # APPKIT_REAL_SECRET_STORE makes a missing store fail the run instead of skipping.
       # On macOS, a keychain of the run's own, unlocked and the default: the runner's login
-      # keychain is locked, and using it raises a prompt that waits forever.
+      # keychain is locked, and using it raises a prompt that waits forever. The last step
+      # puts the runner's keychains back.
       - name: Keychain
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
+          security default-keychain -d user | tr -d ' "' > "$RUNNER_TEMP/default-keychain.txt"
+          security list-keychains -d user | tr -d '"' > "$RUNNER_TEMP/keychains.txt"
           KEYCHAIN="$RUNNER_TEMP/tests.keychain-db"
           KEYCHAIN_PASSWORD="$(uuidgen)"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security list-keychains -d user -s "$KEYCHAIN" $(cat "$RUNNER_TEMP/keychains.txt")
           security default-keychain -d user -s "$KEYCHAIN"
       - name: Secret Service
         if: runner.os == 'Linux'
@@ -76,6 +86,16 @@ jobs:
           dbus-run-session -- sh -c
           'printf ci | gnome-keyring-daemon --unlock --components=secrets > /dev/null
           && python -W error -m pytest -q tests'
+      - name: Put the runner's keychains back
+        if: always() && runner.os == 'macOS'
+        run: |
+          if [ -s "$RUNNER_TEMP/keychains.txt" ]; then
+            security list-keychains -d user -s $(cat "$RUNNER_TEMP/keychains.txt")
+          fi
+          if [ -s "$RUNNER_TEMP/default-keychain.txt" ]; then
+            security default-keychain -d user -s "$(cat "$RUNNER_TEMP/default-keychain.txt")"
+          fi
+          security delete-keychain "$RUNNER_TEMP/tests.keychain-db" 2>/dev/null || true
       - name: The sounds are as generated, with no clicks
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         working-directory: sounds

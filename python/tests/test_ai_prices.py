@@ -4,6 +4,7 @@ The pinned amounts are what Image Description Toolkit (idt_core/pricing.py) and 
 (thechatplace/openai_prices.py) gave on 12/14/2026, so moving either app onto this module can't
 change what it says a request cost.
 """
+import json
 import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -158,9 +159,35 @@ def test_any_dated_snapshot_is_priced_unless_exact():
     ("claude-opus-4-1", "claude-opus-4-1-20250805"),
     ("claude-sonnet-4-5", "claude-sonnet-4-5-20250929"),
     ("claude-haiku-4-5", "claude-haiku-4-5-20251001"),
+    # Anthropic's real IDs for Haiku 3.5; IDT's "claude-haiku-3-5-20241022" never was one.
+    ("claude-3-5-haiku-20241022", "claude-haiku-3-5-20241022"),
+    ("claude-3-5-haiku-latest", "claude-haiku-3-5-20241022"),
 ])
-def test_anthropic_undated_aliases_are_priced(alias, model):
+def test_anthropic_aliases_are_priced(alias, model):
     assert prices.rates_for(alias, exact=True) == prices.rates_for(model)
+
+
+def _raw(models):
+    return {"checked": "2026-12-14", "pages": {"openai": "https://example.com"},
+            "models": {"openai": models}}
+
+
+def test_aliases_that_clash_are_refused():
+    one = {"input": "1", "output": "2"}
+    assert prices._parse(_raw({"a": dict(one, aliases=["a-1"]), "b": one}))[2]["a-1"]
+    with pytest.raises(ValueError, match="names both"):
+        prices._parse(_raw({"a": dict(one, aliases=["b"]), "b": one}))      # another's ID
+    with pytest.raises(ValueError, match="names both"):
+        prices._parse(_raw({"a": dict(one, aliases=["x"]),
+                            "b": dict(one, aliases=["x"])}))               # another's alias
+    with pytest.raises(ValueError):
+        prices._parse({"checked": "x", "pages": {"a": "u", "b": "u"},
+                       "models": {"a": {"m": one}, "b": {"m": one}}})       # two providers
+
+
+def test_a_model_listed_twice_in_the_file_is_refused():
+    with pytest.raises(ValueError, match="twice"):
+        json.loads('{"m": 1, "m": 2}', object_pairs_hook=prices._no_repeats)
 
 
 @pytest.mark.parametrize("model", ["", None, 5, "claude-future-9", "gpt-5-turbo-ish"])

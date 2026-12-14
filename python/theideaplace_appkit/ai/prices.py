@@ -132,17 +132,50 @@ def _price(provider: str, model: str, raw: dict, page: str) -> Price:
         kept_for_old_records=bool(raw.get("kept_for_old_records")))
 
 
-@lru_cache(maxsize=None)
-def _load() -> Tuple[str, Dict[str, Dict[str, Tuple[Price, ...]]]]:
-    raw = json.loads(Path(__file__).with_name("prices.json").read_text(encoding="utf-8"))
+def _parse(raw: dict):
+    """(checked, {provider: {model: (Price, ...)}}, {id or alias: (Price, ...)}) from
+    prices.json's content. Raises ValueError when one ID would name two prices: a model listed
+    twice, or an alias that is another model's ID or another model's alias."""
     out: Dict[str, Dict[str, Tuple[Price, ...]]] = {}
+    flat: Dict[str, Tuple[Price, ...]] = {}
+    owner: Dict[str, str] = {}
+
+    def claim(name: str, model: str, periods) -> None:
+        if name in owner and owner[name] != model:
+            raise ValueError(f"prices.json: {name!r} names both {owner[name]!r} and "
+                             f"{model!r}.")
+        if name in owner and name == model:
+            raise ValueError(f"prices.json: {model!r} is listed twice.")
+        owner[name] = model
+        flat[name] = periods
+
     for provider, models in raw["models"].items():
         page = raw["pages"][provider]
-        out[provider] = {
-            model: tuple(_price(provider, model, p, page)
-                         for p in (entry if isinstance(entry, list) else [entry]))
-            for model, entry in models.items()}
-    return raw["checked"], out
+        out[provider] = {}
+        for model, entry in models.items():
+            entries = entry if isinstance(entry, list) else [entry]
+            periods = tuple(_price(provider, model, p, page) for p in entries)
+            out[provider][model] = periods
+            claim(model, model, periods)
+        for model, entry in models.items():
+            entries = entry if isinstance(entry, list) else [entry]
+            for alias in sorted({a for p in entries for a in p.get("aliases", ())}):
+                claim(alias, model, flat[model])
+    return raw["checked"], out, flat
+
+
+def _no_repeats(pairs):
+    keys = [k for k, _ in pairs]
+    repeated = sorted({k for k in keys if keys.count(k) > 1})
+    if repeated:
+        raise ValueError(f"prices.json lists {', '.join(map(repr, repeated))} twice.")
+    return dict(pairs)
+
+
+@lru_cache(maxsize=None)
+def _load():
+    return _parse(json.loads(Path(__file__).with_name("prices.json").read_text(encoding="utf-8"),
+                             object_pairs_hook=_no_repeats))
 
 
 def checked() -> str:
@@ -152,31 +185,14 @@ def checked() -> str:
 
 def table() -> Dict[str, Dict[str, Tuple[Price, ...]]]:
     """{provider: {model: (Price, ...)}}: every price, each model's in the order they apply
-    (a price with ``expires`` first, then the one after it)."""
+    (a price with ``expires`` first, then the one after it). Aliases aren't listed."""
     return {provider: dict(models) for provider, models in _load()[1].items()}
 
 
-@lru_cache(maxsize=None)
-def _aliases() -> Dict[str, str]:
-    """{alias: model}: other IDs a provider takes for a model in the table ("claude-haiku-4-5"
-    for "claude-haiku-4-5-20251001"), from each entry's ``aliases``."""
-    raw = json.loads(Path(__file__).with_name("prices.json").read_text(encoding="utf-8"))
-    out = {}
-    for models in raw["models"].values():
-        for model, entry in models.items():
-            for p in (entry if isinstance(entry, list) else [entry]):
-                for alias in p.get("aliases", ()):
-                    out[alias] = model
-    return out
-
-
-@lru_cache(maxsize=None)
 def _flat() -> Dict[str, Tuple[Price, ...]]:
-    flat = {model: periods for models in _load()[1].values()
-            for model, periods in models.items()}
-    for alias, model in _aliases().items():
-        flat.setdefault(alias, flat[model])
-    return flat
+    """{model ID or alias: (Price, ...)}. An alias is another ID a provider takes for a model
+    in the table ("claude-haiku-4-5" for "claude-haiku-4-5-20251001")."""
+    return _load()[2]
 
 
 def _moment(as_of) -> datetime:

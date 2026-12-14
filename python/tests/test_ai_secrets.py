@@ -64,6 +64,28 @@ def test_real_store_keeps_text_exactly(real_store):
     assert real_store.load("spaced name") == value
 
 
+@pytest.mark.parametrize("value", ["你好", "中", "漢字", "é"])
+def test_real_store_keeps_text_with_no_ascii(real_store, value):
+    """Text with no ASCII can't be told apart by guessing (UTF-16LE "你好" is valid UTF-8);
+    app-kit's own credentials say how they're written."""
+    real_store.save("claude", value)
+    assert real_store.load("claude") == value
+
+
+def test_real_store_with_an_app_name_that_isnt_ascii():
+    """secret-tool reads --label in the person's locale; "Café" must still be kept."""
+    if not REQUIRED:
+        pytest.skip("Set APPKIT_REAL_SECRET_STORE=1 to test the real store.")
+    store = SecretStore(f"app-kit tests Café {uuid.uuid4().hex[:12]}")
+    try:
+        store.save("claude", FAKE_ANTHROPIC)
+        assert store.load("claude") == FAKE_ANTHROPIC
+        assert store.has("claude")
+    finally:
+        assert store.delete("claude") is True
+    assert store.load("claude") is None
+
+
 def test_real_entries_are_separate(real_store):
     real_store.save("claude", FAKE_ANTHROPIC)
     real_store.save("openai", FAKE_OPENAI)
@@ -103,6 +125,7 @@ def test_writes_the_user_name_it_is_given(real_store):
     try:
         assert pointer.contents.UserName == "idt"
         assert pointer.contents.Persist == 2
+        assert pointer.contents.Comment == secrets._UTF16_MARK
     finally:
         advapi.CredFree(pointer)
 
@@ -177,10 +200,15 @@ class FakeSecretTool:
         self.items = {}
         self.calls = []
         self.fail_store = False
+        self.fail = {}          # verb -> stderr, to fail that verb with
+        self.timeouts = {}      # verb -> timeout it was called with
 
     def __call__(self, argv, input=None, capture_output=None, timeout=None, env=None):
         self.calls.append((list(argv), input))
         verb, rest = argv[1], argv[2:]
+        self.timeouts[verb] = timeout
+        if verb in self.fail:
+            return subprocess.CompletedProcess(argv, 1, b"", self.fail[verb])
         if verb == "store":
             attrs = tuple(rest[2:])
             if self.fail_store:
@@ -193,6 +221,13 @@ class FakeSecretTool:
             if attrs in self.items:
                 return subprocess.CompletedProcess(argv, 0, self.items[attrs], b"")
             return subprocess.CompletedProcess(argv, 1, b"", b"")
+        if verb == "search":
+            # Like secret-tool: exit 0 either way; an unlocked item's listing has its secret.
+            if attrs in self.items:
+                listing = b"[/org/freedesktop/secrets/collection/login/1]\nsecret = " + \
+                    self.items[attrs] + b"\n"
+                return subprocess.CompletedProcess(argv, 0, listing, b"")
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
         if verb == "clear":
             self.items.pop(attrs, None)
             return subprocess.CompletedProcess(argv, 0, b"", b"")
@@ -220,6 +255,50 @@ def test_secret_tool_gets_the_secret_on_stdin_only(fake_tool):
     assert store_argv[1:] == ["store", "--label", "Test App: claude",
                               "service", "Test App", "account", "claude"]
     assert store_input == FAKE_ANTHROPIC.encode()
+
+
+def test_linux_has_searches_and_never_reads(fake_tool):
+    store = SecretStore("Test App", platform="linux")
+    assert not store.has("claude")
+    store.save("claude", FAKE_ANTHROPIC)
+    fake_tool.calls.clear()
+    assert store.has("claude")
+    assert [argv[1] for argv, _ in fake_tool.calls] == ["search"]
+    assert fake_tool.timeouts["search"] == 5
+
+
+def test_linux_delete_searches_then_always_clears(fake_tool):
+    store = SecretStore("Test App", platform="linux")
+    store.save("claude", FAKE_ANTHROPIC)
+    fake_tool.calls.clear()
+    assert store.delete("claude") is True
+    assert [argv[1] for argv, _ in fake_tool.calls] == ["search", "clear"]
+    fake_tool.calls.clear()
+    assert store.delete("claude") is False
+    assert [argv[1] for argv, _ in fake_tool.calls] == ["search", "clear"]
+
+
+def test_linux_failures_with_a_message_are_errors_not_absence(fake_tool):
+    store = SecretStore("Test App", platform="linux")
+    store.save("claude", FAKE_ANTHROPIC)
+    fake_tool.fail["search"] = b"Cannot autolaunch D-Bus without X11 $DISPLAY"
+    with pytest.raises(SecretStoreError):
+        store.delete("claude")
+    assert store.has("claude") is False                 # has() never raises
+    fake_tool.fail = {"lookup": b"The name org.freedesktop.secrets was not provided"}
+    with pytest.raises(SecretStoreError):
+        secrets._linux_read("Test App", "claude")
+    assert store.load("claude") is None                 # load() never raises
+    fake_tool.fail = {"clear": b"no"}
+    with pytest.raises(SecretStoreError):
+        store.delete("claude")
+
+
+def test_linux_waits_for_an_unlock_prompt(fake_tool):
+    store = SecretStore("Test App", platform="linux")
+    store.save("claude", FAKE_ANTHROPIC)
+    store.load("claude")
+    assert fake_tool.timeouts["store"] == fake_tool.timeouts["lookup"] == 120
 
 
 def test_secret_tool_failure_never_repeats_a_key(fake_tool):
@@ -286,6 +365,14 @@ def test_utf16_and_utf8_blobs_decode():
     assert secrets._decode_blob("abc".encode("utf-16-le")) == "abc"
     assert secrets._decode_blob("abc".encode("utf-8")) == "abc"
     assert secrets._decode_blob("中文".encode("utf-16-le")) == "中文"
+
+
+@pytest.mark.parametrize("value", ["你好", "中", "漢字", "é", FAKE_ANTHROPIC])
+def test_marked_blobs_are_always_utf16(value):
+    """UTF-16LE "你好" is also valid UTF-8 ("`O}Y"), so an unmarked guess gets it wrong;
+    a credential app-kit wrote says what it is."""
+    blob = value.encode("utf-16-le")
+    assert secrets._decode_blob(blob, secrets._UTF16_MARK) == value
 
 
 def test_nothing_in_the_module_logs_or_prints():
