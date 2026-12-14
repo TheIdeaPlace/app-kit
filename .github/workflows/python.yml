@@ -38,9 +38,29 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install
         run: python -m pip install pytest cryptography "./python[gallery]"
+      # ai.secrets' round trip runs against each system's real store. On Linux that's the
+      # Secret Service: secret-tool, and gnome-keyring under a D-Bus session of its own.
+      # APPKIT_REAL_SECRET_STORE makes a missing store fail the run instead of skipping.
+      - name: Secret Service
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsecret-tools gnome-keyring dbus-daemon
       - name: Test
+        if: runner.os != 'Linux'
         working-directory: python
+        env:
+          APPKIT_REAL_SECRET_STORE: '1'
         run: python -W error -m pytest -q tests
+      - name: Test
+        if: runner.os == 'Linux'
+        working-directory: python
+        env:
+          APPKIT_REAL_SECRET_STORE: '1'
+        run: >-
+          dbus-run-session -- sh -c
+          'printf ci | gnome-keyring-daemon --unlock --components=secrets > /dev/null
+          && python -W error -m pytest -q tests'
       - name: The sounds are as generated, with no clicks
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         working-directory: sounds
