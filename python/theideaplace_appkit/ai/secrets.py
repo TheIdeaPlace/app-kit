@@ -24,7 +24,6 @@ its keys before, so that app can move a key into Credential Manager the first ti
 """
 from __future__ import annotations
 
-import os  # TEMPORARY PROBE
 import re
 import shutil
 import subprocess
@@ -456,8 +455,7 @@ def _secret_tool(args, data: Optional[bytes] = None, timeout: float = 30):
     # label that isn't ASCII ("Café").
     try:
         return subprocess.run([tool, *args], input=data if data is not None else b"",
-                              capture_output=True, timeout=timeout,
-                              env={**os.environ, "LC_ALL": "C"})  # TEMPORARY PROBE
+                              capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SecretStoreError(f"secret-tool didn't run: {type(exc).__name__}") from None
 

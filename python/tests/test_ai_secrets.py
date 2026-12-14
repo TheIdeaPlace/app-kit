@@ -176,7 +176,6 @@ def test_secret_tool_search_lists_the_item_on_stdout(real_store):
     assert where["stdout"]["item line"], where
     assert not where["stderr"]["item line"], where
     assert real_store.has("claude")
-    assert False, f"TEMPORARY PROBE, streams: {where}"
 
 
 # -- DPAPI files ------------------------------------------------------------------------------
