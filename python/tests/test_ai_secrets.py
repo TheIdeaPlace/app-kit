@@ -73,7 +73,9 @@ def test_real_store_keeps_text_with_no_ascii(real_store, value):
 
 
 def test_real_store_with_an_app_name_that_isnt_ascii():
-    """secret-tool reads --label in the person's locale; "Café" must still be kept."""
+    """secret-tool reads its arguments in the person's locale; "Café" must still be kept.
+    With LC_ALL=C forced, as an earlier version did, this failed on Ubuntu CI: store and
+    search both said "Invalid byte sequence in conversion input" (12/14/2026)."""
     if not REQUIRED:
         pytest.skip("Set APPKIT_REAL_SECRET_STORE=1 to test the real store.")
     store = SecretStore(f"app-kit tests Café {uuid.uuid4().hex[:12]}")

@@ -493,8 +493,9 @@ def _linux_read(service: str, account: str) -> Optional[str]:
 def _linux_search(service: str, account: str, timeout: float) -> bool:
     """Whether an item exists, from ``secret-tool search`` without --unlock, so it never
     raises an unlock prompt. Found means an item line ("[/org/freedesktop/secrets/...]") on
-    standard output; standard error is only for errors, as a GLib or D-Bus warning there
-    mustn't read as an item. The output is only checked, never kept: for an unlocked item it
+    standard output. secret-tool writes the item's attributes to standard error (checked on
+    Ubuntu, 12/14/2026), so a GLib or D-Bus warning there would look the same: standard error
+    is only for errors. The output is only checked, never kept: for an unlocked item it
     includes the secret. Raises when the search itself fails."""
     done = _secret_tool(["search", "service", service, "account", account], timeout=timeout)
     if done.returncode != 0:
