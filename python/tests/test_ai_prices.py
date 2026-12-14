@@ -140,9 +140,27 @@ def test_dated_snapshot_is_priced_as_its_model():
     assert prices.rates_for("claude-haiku-4-5-20251001").page_name == "Claude Haiku 4.5"
 
 
-def test_any_dated_snapshot_is_priced_unlike_the_chat_place():
-    """The Chat Place priced only the snapshots it listed; this, like IDT, prices any."""
+def test_any_dated_snapshot_is_priced_unless_exact():
+    """The Chat Place priced only the snapshots it listed; this, like IDT, prices any, and
+    exact=True gives The Chat Place's rule."""
     assert prices.rates_for("gpt-5.4-2099-01-01") == prices.rates_for("gpt-5.4")
+    assert prices.rates_for("gpt-5.4-2099-01-01", exact=True) is None
+    assert not prices.is_priced("gpt-5.4-2099-01-01", exact=True)
+    with pytest.raises(Unpriced):
+        prices.estimate("gpt-5.4-2099-01-01", 1, 1, exact=True)
+    for snapshot in ("gpt-5-nano-2025-08-07", "gpt-5.4-nano-2026-03-17",
+                     "gpt-5.4-mini-2026-03-17", "gpt-5.4-2026-03-05", "gpt-5.5-2026-04-23"):
+        assert prices.rates_for(snapshot, exact=True) is not None, snapshot
+
+
+@pytest.mark.parametrize("alias, model", [
+    ("claude-opus-4-5", "claude-opus-4-5-20251101"),
+    ("claude-opus-4-1", "claude-opus-4-1-20250805"),
+    ("claude-sonnet-4-5", "claude-sonnet-4-5-20250929"),
+    ("claude-haiku-4-5", "claude-haiku-4-5-20251001"),
+])
+def test_anthropic_undated_aliases_are_priced(alias, model):
+    assert prices.rates_for(alias, exact=True) == prices.rates_for(model)
 
 
 @pytest.mark.parametrize("model", ["", None, 5, "claude-future-9", "gpt-5-turbo-ish"])
@@ -273,6 +291,8 @@ def test_unknown_model_is_unpriced():
     (0.0996, "10 cents"), (0, "0 cents"),
     (0.995, "$1.00"), (0.99499, "99 cents"), (-5, "0 cents"),
     (1e-7, "less than 0.0001 cents"), (1e-6, "0.0001 cents"),
+    # IDT said "6e-05 cents" and "9.5e-05 cents" for these: a fix, not a match.
+    (0.0000006, "less than 0.0001 cents"), (0.00000095, "less than 0.0001 cents"),
     # Decimals, as estimate gives them.
     (Decimal("0.995"), "$1.00"), (Decimal("0.0008585"), "0.086 cents"),
 ])

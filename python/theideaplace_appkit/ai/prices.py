@@ -45,8 +45,10 @@ __all__ = [
     "cost_words",
 ]
 
-#: Providers that don't charge per token, and what's said instead of a price (Image
-#: Description Toolkit's names for them).
+#: Providers that don't charge per token, and what's said instead of a price, by Image
+#: Description Toolkit's names for them. "ollama cloud" is Ollama's cloud models run through
+#: Ollama on this computer, on an Ollama plan; it isn't ``keys``' "ollama-cloud", the API at
+#: ollama.com that takes a key.
 NO_PER_TOKEN_CHARGE = {
     "ollama": "no charge",
     "ollama cloud": "Ollama plan",
@@ -155,8 +157,26 @@ def table() -> Dict[str, Dict[str, Tuple[Price, ...]]]:
 
 
 @lru_cache(maxsize=None)
+def _aliases() -> Dict[str, str]:
+    """{alias: model}: other IDs a provider takes for a model in the table ("claude-haiku-4-5"
+    for "claude-haiku-4-5-20251001"), from each entry's ``aliases``."""
+    raw = json.loads(Path(__file__).with_name("prices.json").read_text(encoding="utf-8"))
+    out = {}
+    for models in raw["models"].values():
+        for model, entry in models.items():
+            for p in (entry if isinstance(entry, list) else [entry]):
+                for alias in p.get("aliases", ()):
+                    out[alias] = model
+    return out
+
+
+@lru_cache(maxsize=None)
 def _flat() -> Dict[str, Tuple[Price, ...]]:
-    return {model: periods for models in _load()[1].values() for model, periods in models.items()}
+    flat = {model: periods for models in _load()[1].values()
+            for model, periods in models.items()}
+    for alias, model in _aliases().items():
+        flat.setdefault(alias, flat[model])
+    return flat
 
 
 def _moment(as_of) -> datetime:
@@ -169,15 +189,21 @@ def _moment(as_of) -> datetime:
     raise TypeError("as_of is a datetime or a date.")
 
 
-def rates_for(model, as_of=None) -> Optional[Price]:
+def rates_for(model, as_of=None, *, exact: bool = False) -> Optional[Price]:
     """The ``Price`` for ``model`` in force at ``as_of`` (now when None; a naive datetime or a
-    date is taken as UTC), or None. A dated snapshot ("gpt-5-mini-2025-08-07",
-    "claude-haiku-4-5-20251001") is priced as its model when the table has no entry of its
-    own."""
+    date is taken as UTC), or None. A model's aliases in the table ("claude-haiku-4-5") are
+    priced as it.
+
+    A dated snapshot ("gpt-5-mini-2025-08-07") with no entry of its own is priced as its
+    model, as Image Description Toolkit does. That's a guess: providers have priced some
+    snapshots differently (gpt-4o-2024-05-13 was $5 / $15 when gpt-4o was $2.50 / $10).
+    ``exact=True`` prices only IDs the table has, as The Chat Place did."""
     if not isinstance(model, str) or not model:
         return None
     flat = _flat()
-    periods = flat.get(model) or flat.get(_DATED_SNAPSHOT.sub("", model))
+    periods = flat.get(model)
+    if periods is None and not exact:
+        periods = flat.get(_DATED_SNAPSHOT.sub("", model))
     if not periods:
         return None
     moment = _moment(as_of)
@@ -187,13 +213,13 @@ def rates_for(model, as_of=None) -> Optional[Price]:
     return None
 
 
-def is_priced(model, as_of=None) -> bool:
-    return rates_for(model, as_of) is not None
+def is_priced(model, as_of=None, *, exact: bool = False) -> bool:
+    return rates_for(model, as_of, exact=exact) is not None
 
 
-def require_price(model, as_of=None) -> Price:
+def require_price(model, as_of=None, *, exact: bool = False) -> Price:
     """``rates_for``, raising ``Unpriced`` instead of giving None."""
-    price = rates_for(model, as_of)
+    price = rates_for(model, as_of, exact=exact)
     if price is None:
         raise Unpriced(f"No price is known for model {model!r}.")
     return price
@@ -207,7 +233,7 @@ def _count(name: str, value) -> int:
 
 def estimate(model, input_tokens: int, output_tokens: int, cached_input_tokens: int = 0, *,
              cache_write_tokens: int = 0, long_context: Optional[bool] = None,
-             as_of=None) -> Decimal:
+             as_of=None, exact: bool = False) -> Decimal:
     """What this many tokens cost, in US dollars, at standard (not batch or priority) rates.
 
     ``input_tokens`` counts every input token, cached and cache-written ones included, as
@@ -221,10 +247,12 @@ def estimate(model, input_tokens: int, output_tokens: int, cached_input_tokens: 
     without long-context rates. A model with no long-context rates is charged its standard
     ones either way.
 
+    ``exact`` is ``rates_for``'s.
+
     Raises ``Unpriced`` for a model with no price, or cached or cache-written tokens the model
     has no rate for, and ``ValueError`` for counts that can't be (more cached than input).
     """
-    price = require_price(model, as_of)
+    price = require_price(model, as_of, exact=exact)
     n = _count("input_tokens", input_tokens)
     o = _count("output_tokens", output_tokens)
     c = _count("cached_input_tokens", cached_input_tokens)
@@ -283,9 +311,11 @@ def _figures(amount, value: float) -> str:
     if dollars >= 1:
         return f"${dollars:,.2f}"
     cents = value * 100
-    if cents < 0.00005:  # :.2g would switch to "1e-05"
-        return "less than 0.0001 cents"
     text = f"{cents:.0f}" if cents >= 9.95 else f"{cents:.2g}"
+    # :.2g switches to exponents ("6e-05") below 0.0001. Image Description Toolkit's
+    # format_dollars tested cents < 0.00005, so it said "6e-05 cents" for $0.0000006.
+    if "e" in text:
+        return "less than 0.0001 cents"
     return "1 cent" if text == "1" else f"{text} cents"
 
 

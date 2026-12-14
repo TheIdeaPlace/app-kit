@@ -14,6 +14,11 @@
 
 Nothing here logs or prints a secret, and no error message contains one.
 
+Call ``load`` and ``save`` off a GUI's UI thread: the Keychain or a keyring may ask the person to
+allow or unlock it, and the call waits for the answer. On a Mac, a key saved by another program
+(Image Description Toolkit saved its keys with the ``security`` tool) asks once to be allowed;
+"Always Allow" stops it asking.
+
 ``migrate_dpapi_file`` reads a file that Windows' DPAPI protected, the way The Chat Place kept
 its keys before, so that app can move a key into Credential Manager the first time it reads it.
 """
@@ -57,9 +62,11 @@ _NAME = re.compile(r"[^\x00-\x1f\x7f]{1,200}")
 
 
 def _check_name(what: str, value) -> str:
-    if not isinstance(value, str) or not _NAME.fullmatch(value) or value != value.strip():
+    # No leading "-": secret-tool would read the name as an option.
+    if not isinstance(value, str) or not _NAME.fullmatch(value) or value != value.strip() \
+            or value.startswith("-"):
         raise ValueError(f"A secret's {what} must be 1 to 200 characters, with no control "
-                         "characters or surrounding spaces.")
+                         "characters or surrounding spaces, and not start with a hyphen.")
     return value
 
 
@@ -277,7 +284,9 @@ def _dpapi(data: bytes, protect: bool) -> bytes:
     source = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
     result = Blob()
     function = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
-    function.argtypes = [ctypes.POINTER(Blob), wintypes.LPCWSTR, ctypes.POINTER(Blob),
+    # The second parameter is the description: an input to CryptProtectData, an output
+    # (LPWSTR*) from CryptUnprotectData. Always None here, so a pointer of either kind.
+    function.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.POINTER(Blob),
                          ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
     function.restype = wintypes.BOOL
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
@@ -439,7 +448,8 @@ def _stderr(done) -> str:
 
 def _linux_write(service: str, account: str, value: str) -> None:
     done = _secret_tool(["store", "--label", f"{service}: {account}",
-                         "service", service, "account", account], value.encode("utf-8"))
+                         "service", service, "account", account], value.encode("utf-8"),
+                        timeout=120)  # time for the person to answer an unlock prompt
     if done.returncode != 0:
         raise SecretStoreError(f"secret-tool didn't keep it: {_stderr(done)}")
 

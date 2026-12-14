@@ -68,14 +68,20 @@
         "input": "5",
         "cached_input": "0.5",
         "cache_write": "6.25",
-        "output": "25"
+        "output": "25",
+        "aliases": [
+          "claude-opus-4-5"
+        ]
       },
       "claude-opus-4-1-20250805": {
         "page_name": "Claude Opus 4.1",
         "input": "15",
         "cached_input": "1.5",
         "cache_write": "18.75",
-        "output": "75"
+        "output": "75",
+        "aliases": [
+          "claude-opus-4-1"
+        ]
       },
       "claude-sonnet-5-5": {
         "page_name": "Claude Sonnet 5.5",
@@ -103,7 +109,10 @@
         "input": "3",
         "cached_input": "0.3",
         "cache_write": "3.75",
-        "output": "15"
+        "output": "15",
+        "aliases": [
+          "claude-sonnet-4-5"
+        ]
       },
       "claude-haiku-5-5": {
         "page_name": "Claude Haiku 5.5",
@@ -124,7 +133,10 @@
         "input": "1",
         "cached_input": "0.1",
         "cache_write": "1.25",
-        "output": "5"
+        "output": "5",
+        "aliases": [
+          "claude-haiku-4-5"
+        ]
       },
       "claude-haiku-3-5-20241022": {
         "page_name": "Claude Haiku 3.5",
@@ -304,7 +316,10 @@
           "input": "10",
           "cached_input": "1",
           "output": "45"
-        }
+        },
+        "aliases": [
+          "gpt-5.5-2026-04-23"
+        ]
       },
       "gpt-5.4": {
         "page_name": "gpt-5.4",
@@ -316,19 +331,28 @@
           "input": "5",
           "cached_input": "0.5",
           "output": "22.5"
-        }
+        },
+        "aliases": [
+          "gpt-5.4-2026-03-05"
+        ]
       },
       "gpt-5.4-mini": {
         "page_name": "gpt-5.4-mini",
         "input": "0.75",
         "cached_input": "0.075",
-        "output": "4.5"
+        "output": "4.5",
+        "aliases": [
+          "gpt-5.4-mini-2026-03-17"
+        ]
       },
       "gpt-5.4-nano": {
         "page_name": "gpt-5.4-nano",
         "input": "0.2",
         "cached_input": "0.02",
-        "output": "1.25"
+        "output": "1.25",
+        "aliases": [
+          "gpt-5.4-nano-2026-03-17"
+        ]
       },
       "gpt-5.2": {
         "page_name": "gpt-5.2",
@@ -415,7 +439,10 @@
         "output": "0.4",
         "source": "https://developers.openai.com/api/docs/pricing.md",
         "note": "Shut down 12/11/2026. Its last price on the pricing page, 11/18/2026.",
-        "kept_for_old_records": true
+        "kept_for_old_records": true,
+        "aliases": [
+          "gpt-5-nano-2025-08-07"
+        ]
       },
       "o3": {
         "page_name": "o3",

@@ -1,9 +1,11 @@
 """ai.secrets: the system's secret store, DPAPI files, scrubbing.
 
 The round trip runs against the real store of whichever system the tests are on: Credential
-Manager, the Keychain, or the Secret Service through secret-tool. CI sets
-APPKIT_REAL_SECRET_STORE=1, which turns a store that isn't there into a failure instead of a skip,
-so the real check can't quietly stop running. Everything else uses fakes.
+Manager, the Keychain, or the Secret Service through secret-tool. It runs only with
+APPKIT_REAL_SECRET_STORE=1, which CI sets (after giving macOS an unlocked keychain of its own and
+Linux a keyring), and then a store that isn't there fails instead of skipping, so the real check
+can't quietly stop running. Without it the real tests skip: on a Mac they can raise Keychain
+prompts. Everything else uses fakes.
 """
 import os
 import subprocess
@@ -23,11 +25,11 @@ REQUIRED = os.environ.get("APPKIT_REAL_SECRET_STORE") == "1"
 
 @pytest.fixture
 def real_store():
+    if not REQUIRED:
+        pytest.skip("Set APPKIT_REAL_SECRET_STORE=1 to test the real store.")
     store = SecretStore(f"app-kit tests {uuid.uuid4().hex[:12]}")
     if not store.available():
-        if REQUIRED:
-            pytest.fail(f"No {secrets.store_name()} on this machine, and CI needs one.")
-        pytest.skip(f"No {secrets.store_name()} here.")
+        pytest.fail(f"No {secrets.store_name()} on this machine, and CI needs one.")
     yield store
     for name in ("claude", "openai", "spaced name"):
         try:
@@ -253,7 +255,8 @@ def test_a_store_that_breaks_reads_as_nothing_kept(monkeypatch):
 
 # -- Names and values ----------------------------------------------------------------------
 
-@pytest.mark.parametrize("bad", ["", " lead", "trail ", "new\nline", "x" * 201, None, 5])
+@pytest.mark.parametrize("bad", ["", " lead", "trail ", "new\nline", "x" * 201, None, 5,
+                                 "-starts-with-a-hyphen"])
 def test_bad_names_are_refused(bad):
     with pytest.raises(ValueError):
         SecretStore(bad)

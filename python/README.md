@@ -71,7 +71,8 @@ be tested on its own and used from any app.
 - `ai.prices`: what Claude and OpenAI models cost, from `ai/prices.json`, in US dollars per
   million tokens: input, cached input, output, and where the page has them a cache write rate,
   long-context rates and the date a price ends. `rates_for(model, as_of=None)` gives a `Price` of
-  `Decimal`s, or None, and prices a dated snapshot ("gpt-5-mini-2025-08-07") as its model.
+  `Decimal`s, or None. It takes a model's aliases ("claude-haiku-4-5"), and prices a dated
+  snapshot ("gpt-5-mini-2025-08-07") as its model unless `exact=True`.
   `estimate(model, input_tokens, output_tokens, cached_input_tokens=0)` gives dollars or raises
   `Unpriced`. `cost_words(amount)` says a cost in whole cents ("6 cents", "less than a cent"), or
   with `style=FIGURES` to two figures under ten cents ("2.1 cents"). `NO_PER_TOKEN_CHARGE` names
@@ -101,6 +102,9 @@ together, merge, then tag `python-v<version>`. Apps move to the new tag on their
 ```
 python -m pytest python/tests
 ```
+
+`ai.secrets`' round trip through the real store runs only with `APPKIT_REAL_SECRET_STORE=1`, as
+CI sets it; on a Mac it can raise Keychain prompts.
 
 ## Test coverage
 

@@ -31,6 +31,8 @@ jobs:
           - os: ubuntu-latest
             python: '3.9'
     runs-on: ${{ matrix.os }}
+    # A Keychain or keyring prompt nobody can answer would otherwise wait for six hours.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -41,6 +43,19 @@ jobs:
       # ai.secrets' round trip runs against each system's real store. On Linux that's the
       # Secret Service: secret-tool, and gnome-keyring under a D-Bus session of its own.
       # APPKIT_REAL_SECRET_STORE makes a missing store fail the run instead of skipping.
+      # On macOS, a keychain of the run's own, unlocked and the default: the runner's login
+      # keychain is locked, and using it raises a prompt that waits forever.
+      - name: Keychain
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/tests.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -d user -s "$KEYCHAIN"
       - name: Secret Service
         if: runner.os == 'Linux'
         run: |
