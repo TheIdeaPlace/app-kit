@@ -819,9 +819,9 @@ def test_a_kill_during_close_waits_and_then_does_nothing(monkeypatch):
                     return True
             monkeypatch.setattr(cli_agents, "_kernel32", lambda: Kernel())
         else:
-            def record_group(pid):
-                calls.append(("group", threading.current_thread().name))
-            monkeypatch.setattr(cli_agents, "_kill_group", slow_end(record_group))
+            # Each group kill is recorded once, as ("close", thread) by slow_end; the process
+            # is killed in the finally below.
+            monkeypatch.setattr(cli_agents, "_kill_group", slow_end(lambda pid: None))
         monkeypatch.setattr(cli_agents.subprocess, "run",
                             lambda *a, **k: calls.append(("taskkill", "")))
 
