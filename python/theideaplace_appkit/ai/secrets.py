@@ -508,6 +508,9 @@ def _linux_delete(service: str, account: str) -> bool:
     existed = _linux_search(service, account, timeout=30)
     done = _secret_tool(["clear", "service", service, "account", account],
                         timeout=_UNLOCK_TIMEOUT)
-    if done.returncode != 0:
+    # clear exits 1 without a word when nothing matched, which is only right if the search
+    # found nothing either.
+    silent = not (done.stderr and done.stderr.strip())
+    if done.returncode != 0 and (existed or not silent):
         raise SecretStoreError(f"secret-tool didn't forget it: {_stderr(done)}")
     return existed

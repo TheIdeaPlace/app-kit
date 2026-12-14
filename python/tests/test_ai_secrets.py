@@ -229,8 +229,9 @@ class FakeSecretTool:
                 return subprocess.CompletedProcess(argv, 0, listing, b"")
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         if verb == "clear":
-            self.items.pop(attrs, None)
-            return subprocess.CompletedProcess(argv, 0, b"", b"")
+            # Like secret-tool: exit 1, saying nothing, when nothing matched.
+            found = self.items.pop(attrs, None) is not None
+            return subprocess.CompletedProcess(argv, 0 if found else 1, b"", b"")
         raise AssertionError(verb)
 
 
@@ -290,6 +291,10 @@ def test_linux_failures_with_a_message_are_errors_not_absence(fake_tool):
         secrets._linux_read("Test App", "claude")
     assert store.load("claude") is None                 # load() never raises
     fake_tool.fail = {"clear": b"no"}
+    with pytest.raises(SecretStoreError):
+        store.delete("claude")
+    # Found by the search, then a silent failure to clear it: still an error.
+    fake_tool.fail = {"clear": b""}
     with pytest.raises(SecretStoreError):
         store.delete("claude")
 
