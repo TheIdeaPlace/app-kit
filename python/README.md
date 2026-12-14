@@ -48,6 +48,39 @@ be tested on its own and used from any app.
   hidden flag and input types. Every request times out, and closing always ends the process
   tree. From The Chat Place.
 
+- `ai.secrets`: secrets such as API keys in the system's own store. `SecretStore(app_name)` has
+  `save(name, value)`, `load(name)`, `has(name)`, `delete(name)` and `available()`; a store that
+  won't keep or forget something raises `SecretStoreError`, and an unreadable one loads as
+  nothing. Windows uses Credential Manager, with the target `"<app name>/<name>"`, which is how
+  Image Description Toolkit has always kept its keys. macOS uses the Keychain through the
+  Security framework (service: the app name, account: the name). Linux uses the Secret Service
+  through `secret-tool`. The secret is never on a command line or in a log. Also here:
+  `migrate_dpapi_file(path)`, which reads one of The Chat Place's old DPAPI key files so it can
+  move the key over, `scrub(text)`, which hides anything shaped like an Anthropic or OpenAI key,
+  and `key_ending(key)`, its last four characters.
+
+- `ai.keys`: a provider's API key, in Image Description Toolkit's order:
+  `resolve_api_key(provider, store, extra_sources)` tries the environment variable
+  (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_API_KEY`), then the `SecretStore`, then each of
+  the app's own sources (callables, given the provider's name, for a settings file or an old key
+  file). `key_source` says which one it came from. Providers are `"anthropic"` (or `"claude"`),
+  `"openai"` and `"ollama-cloud"` (or `"ollama.com"`); any other needs no key, which
+  `requires_api_key` says. `looks_like_key(provider, text)` checks pasted text, and
+  `save_api_key` and `delete_api_key` keep a key where `resolve_api_key` looks.
+
+- `ai.prices`: what Claude and OpenAI models cost, from `ai/prices.json`, in US dollars per
+  million tokens: input, cached input, output, and where the page has them a cache write rate,
+  long-context rates and the date a price ends. `rates_for(model, as_of=None)` gives a `Price` of
+  `Decimal`s, or None. It takes a model's aliases ("claude-haiku-4-5"), and prices a dated
+  snapshot ("gpt-5-mini-2025-08-07") as its model unless `exact=True`.
+  `estimate(model, input_tokens, output_tokens, cached_input_tokens=0)` gives dollars or raises
+  `Unpriced`. `cost_words(amount)` says a cost in whole cents ("6 cents", "less than a cent"), or
+  with `style=FIGURES` to two figures under ten cents ("2.1 cents"). `NO_PER_TOKEN_CHARGE` names
+  the providers that don't charge by the token. The **Model prices** workflow compares the table
+  with the pricing pages every Monday (`tools/check_model_prices.py`) and keeps an issue labelled
+  `model-prices` open while they differ. A frozen app needs `prices.json` bundled: with
+  PyInstaller, `--collect-data theideaplace_appkit`.
+
 ## Using it
 
 Pin a tag or a commit of main in the app's `requirements.txt`:
@@ -69,6 +102,9 @@ together, merge, then tag `python-v<version>`. Apps move to the new tag on their
 ```
 python -m pytest python/tests
 ```
+
+`ai.secrets`' round trip through the real store runs only with `APPKIT_REAL_SECRET_STORE=1`, as
+CI sets it; on a Mac it can raise Keychain prompts.
 
 ## Test coverage
 
