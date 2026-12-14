@@ -31,6 +31,23 @@ be tested on its own and used from any app.
   and `.download(entry)`, raising a `GalleryProblem` whose text can be shown. Checking the signature
   needs the `gallery` extra (`pycryptodomex`), or `cryptography`.
 
+- `cli_agents`: running the `claude` and `codex` command-line tools on the person's own
+  subscription. `find_claude` and `find_codex` return the native program, never a `.cmd`, `.bat`
+  or `.ps1` shim or a Node script, and look in the Homebrew, npm and installer folders that an
+  app started from the Finder or a desktop menu can't see. `claude_child_environment` and
+  `codex_child_environment` drop the API keys, endpoints and host-session variables that would
+  move billing off the subscription (the lists are constants). `check_claude_sign_in` and
+  `check_codex_login` say how each is signed in, as plain data each app words itself, and
+  `claude_uses_api_key` reads `apiKeySource` from Claude Code's `system/init` event.
+  `ProcessTree` kills a child with everything it started: a Job Object on Windows, a process
+  group elsewhere. From The Chat Place; used by The Chat Place and Image Description Toolkit.
+
+- `codex_app_server`: a small read-only client for `codex app-server --listen stdio://`.
+  `check_account` reads the account and says whether it's ChatGPT with the default model
+  provider; `list_models` gives every model with its display name, reasoning efforts, default,
+  hidden flag and input types. Every request times out, and closing always ends the process
+  tree. From The Chat Place; used by The Chat Place and Image Description Toolkit.
+
 ## Using it
 
 Pin a tag or a commit of main in the app's `requirements.txt`:

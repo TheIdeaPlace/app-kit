@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "theideaplace-appkit"
-version = "0.3.0"
+version = "0.4.0"
 description = "Shared pieces for The Idea Place's wxPython apps."
 readme = "README.md"
 license = "MIT"
