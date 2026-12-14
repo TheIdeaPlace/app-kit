@@ -160,6 +160,24 @@ def test_secret_service_item_has_service_and_account_attributes(real_store):
     assert "claude" in found.stdout + found.stderr
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="secret-tool is Linux's")
+def test_secret_tool_search_lists_the_item_on_stdout(real_store):
+    """has() and delete() count an item as found only by the "[/..." line on stdout, so check
+    that's where the real secret-tool puts it. Only which stream holds what is reported, never
+    the output: it includes the secret."""
+    real_store.save("claude", FAKE_ANTHROPIC)
+    done = secrets._secret_tool(["search", "service", real_store.app_name,
+                                 "account", "claude"])
+    out, err = done.stdout or b"", done.stderr or b""
+    where = {name: {"item line": secrets._ITEM_LINE.search(text) is not None,
+                    "attributes": b"attribute.account" in text}
+             for name, text in (("stdout", out), ("stderr", err))}
+    assert done.returncode == 0
+    assert where["stdout"]["item line"], where
+    assert not where["stderr"]["item line"], where
+    assert real_store.has("claude")
+
+
 # -- DPAPI files ------------------------------------------------------------------------------
 
 @pytest.mark.skipif(sys.platform != "win32", reason="DPAPI is Windows'")
@@ -266,6 +284,19 @@ def test_linux_has_searches_and_never_reads(fake_tool):
     assert store.has("claude")
     assert [argv[1] for argv, _ in fake_tool.calls] == ["search"]
     assert fake_tool.timeouts["search"] == 5
+
+
+def test_a_warning_on_stderr_is_not_an_item(monkeypatch):
+    warning = b"(secret-tool:4242): GLib-GIO-WARNING **: couldn't connect to accessibility bus"
+
+    def run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, b"", warning)
+
+    monkeypatch.setattr(secrets.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(secrets.subprocess, "run", run)
+    store = SecretStore("Test App", platform="linux")
+    assert store.has("claude") is False
+    assert secrets._linux_search("Test App", "claude", timeout=5) is False
 
 
 def test_linux_delete_searches_then_always_clears(fake_tool):
