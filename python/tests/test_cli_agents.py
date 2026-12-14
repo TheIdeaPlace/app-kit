@@ -31,9 +31,11 @@ def _native(path, header=b"MZ synthetic"):
 # -- finding claude -------------------------------------------------------------------------
 
 
-def test_find_claude_prefers_the_native_program_on_the_path():
-    lookup = find_claude(which=lambda n: "C:\\x\\claude.exe", native_candidates=[])
-    assert lookup == ClaudeLookup("C:\\x\\claude.exe") and lookup.found
+def test_find_claude_prefers_the_native_program_on_the_path(tmp_path):
+    native = str(_native(tmp_path / "claude.exe"))
+    other = _native(tmp_path / "other" / "claude.exe")
+    lookup = find_claude(which=lambda n: native, native_candidates=[other])
+    assert lookup == ClaudeLookup(native) and lookup.found
 
 
 @pytest.mark.parametrize("script", ["C:\\npm\\claude.CMD", "C:\\npm\\claude.bat",
@@ -42,9 +44,21 @@ def test_find_claude_refuses_scripts(script, tmp_path):
     lookup = find_claude(which=lambda n: script, native_candidates=[])
     assert lookup.path is None and lookup.reason == cli_agents.CLAUDE_IS_SCRIPT
     assert lookup.refused == script and not lookup.found
-    native = tmp_path / "claude.exe"
-    native.write_bytes(b"")
+    native = _native(tmp_path / "claude.exe")
     assert find_claude(which=lambda n: script, native_candidates=[native]).path == str(native)
+
+
+@pytest.mark.parametrize("content", [b"", b"#!/bin/sh\nexec ~/.claude/local/claude \"$@\"\n",
+                                     b"echo not a program"])
+def test_find_claude_never_returns_a_wrapper_or_an_empty_file(tmp_path, content):
+    """Only a native program, on the PATH and among the candidates alike."""
+    wrapper = _native(tmp_path / "bin" / "claude", content)
+    candidate = _native(tmp_path / "local" / "claude", content)
+    lookup = find_claude(which=lambda n: str(wrapper), native_candidates=[candidate])
+    assert lookup == ClaudeLookup(None, cli_agents.CLAUDE_IS_SCRIPT, str(wrapper))
+    native = _native(tmp_path / "native" / "claude", b"\x7fELF")
+    assert find_claude(which=lambda n: str(wrapper),
+                       native_candidates=[candidate, native]).path == str(native)
 
 
 def test_find_claude_missing():
@@ -56,15 +70,16 @@ def test_find_claude_uses_the_native_program_behind_an_npm_shim(tmp_path):
     """A newer npm install's claude.cmd starts the native claude.exe, which is used
     directly, never through cmd.exe."""
     npm = tmp_path / "npm"
-    exe = npm / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
-    exe.parent.mkdir(parents=True)
-    exe.write_bytes(b"")
+    exe = _native(npm / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe")
     shim = npm / "claude.cmd"
     shim.write_text("@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n"
                     ":start\r\nSETLOCAL\r\nCALL :find_dp0\r\n"
                     '"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n')
     lookup = find_claude(which=lambda n: str(shim), native_candidates=[])
     assert lookup.path is not None and Path(lookup.path).samefile(exe)
+    # Not if what it names isn't a native program.
+    exe.write_bytes(b"")
+    assert find_claude(which=lambda n: str(shim), native_candidates=[]).path is None
     # An old shim that runs cli.js through Node is refused, even with node.exe beside it
     # (nvm-windows), which it also names.
     exe.unlink()
@@ -85,8 +100,7 @@ def test_find_claude_refuses_a_node_script(tmp_path):
     from the Finder can't find."""
     script = tmp_path / "claude"
     script.write_text("#!/usr/bin/env node\nrequire('./cli.js')\n")
-    native = tmp_path / "native-claude"
-    native.write_bytes(b"\xcf\xfa\xed\xfe")
+    native = _native(tmp_path / "native-claude", b"\xcf\xfa\xed\xfe")
     lookup = find_claude(which=lambda n: str(script), native_candidates=[])
     assert lookup.path is None and lookup.reason == cli_agents.CLAUDE_IS_SCRIPT
     lookup = find_claude(which=lambda n: str(script), native_candidates=[script, native])
@@ -121,9 +135,32 @@ def test_the_real_claude_lookup_finds_a_program_or_nothing():
     if lookup.path is None:
         assert lookup.reason in (cli_agents.CLAUDE_IS_SCRIPT, cli_agents.CLAUDE_NOT_FOUND)
     else:
-        assert Path(lookup.path).is_file()
-        assert not lookup.path.lower().endswith(cli_agents.SCRIPT_SUFFIXES)
-        assert not cli_agents._is_node_script(lookup.path)
+        assert is_native_program(lookup.path)
+
+
+def _program_on_path(tmp_path, monkeypatch, name):
+    """A real native program (a copy of this Python) named ``name``, first on the PATH."""
+    import shutil
+    folder = tmp_path / "path"
+    folder.mkdir(exist_ok=True)
+    program = folder / (name + (".exe" if sys.platform == "win32" else ""))
+    shutil.copy(sys.executable, program)
+    monkeypatch.setenv("PATH", str(folder) + os.pathsep + os.environ.get("PATH", ""))
+    return program
+
+
+def test_the_real_claude_lookup_finds_a_program_on_the_path(tmp_path, monkeypatch):
+    """The real lookup (shutil.which, this system's headers and permissions) on each CI
+    system, with a real native program to find."""
+    program = _program_on_path(tmp_path, monkeypatch, "claude")
+    lookup = find_claude()
+    assert lookup.path is not None and Path(lookup.path).samefile(program)
+
+
+def test_the_real_codex_lookup_finds_a_program_on_the_path(tmp_path, monkeypatch):
+    program = _program_on_path(tmp_path, monkeypatch, "codex")
+    found = find_codex()
+    assert found is not None and Path(found).samefile(program)
 
 
 # -- finding codex --------------------------------------------------------------------------
@@ -471,7 +508,7 @@ def test_says_why_it_could_not_tell():
                       code=1)) == (cli_agents.TOO_OLD, "error: unknown command 'auth'")
     assert check(_run(stderr="\nenv: node: No such file or directory\n", code=127)) == (
         cli_agents.NO_ANSWER, "env: node: No such file or directory")
-    assert check(_run(code=3)) == (cli_agents.NO_ANSWER, "")
+    assert check(_run(code=3)) == (cli_agents.NO_ANSWER, "exit code 3")
 
 
 def test_asked_with_the_child_environment(monkeypatch):
@@ -515,6 +552,26 @@ def test_api_key_source_only_from_the_init_event():
     assert cli_agents.claude_api_key_source(
         {"type": "system", "subtype": "init", "apiKeySource": 3}) is None
     assert cli_agents.claude_api_key_source("not an event") is None
+    # Any other dict: it can't tell.
+    assert cli_agents.claude_uses_api_key({"type": "assistant", "apiKeySource": "x"}) is None
+    assert cli_agents.claude_uses_api_key({}) is None
+
+
+@pytest.mark.parametrize("token,off", [
+    (None, False), ("", False), ("none", False), ("claude.ai", False),
+    ("CLAUDE_CODE_OAUTH_TOKEN", False), ("ANTHROPIC_AUTH_TOKEN", True),
+    ("apiKeyHelper", True), ("something-new", True)])
+def test_a_token_that_isnt_the_subscription_is_off_it(token, off):
+    """From The Chat Place's billing.token_problem_source: a token from a settings file's
+    env.ANTHROPIC_AUTH_TOKEN, or one not known yet, isn't the subscription."""
+    event = {"type": "system", "subtype": "init", "apiKeySource": "none"}
+    if token is not None:
+        event["tokenSource"] = token
+    assert cli_agents.claude_uses_api_key(event) is off
+    assert cli_agents.claude_token_problem_source(event) == (token if off else None)
+    # Also read from initialize's account, which has no type.
+    account = {"tokenSource": token} if token is not None else {}
+    assert cli_agents.claude_token_problem_source(account) == (token if off else None)
 
 
 # -- Codex login status ---------------------------------------------------------------------
@@ -544,6 +601,13 @@ def test_codex_other_answers():
     assert "sk-" not in key.text
     other = cli_agents.check_codex_login("codex", run=_codex(stdout="Logged in using SSO\n"))
     assert other.logged_in and other.method == "other"
+    # Nothing after " - " is kept, whatever the wording.
+    for line in ("Logged in using a token - tok-***XYZ", "Logged in using ChatGPT - a@b.c",
+                 "Not logged in - key sk-***1"):
+        said = cli_agents.check_codex_login("codex", run=_codex(stderr=line + "\n"))
+        assert " - " not in said.text and "***" not in said.text
+    odd = cli_agents.check_codex_login("codex", run=_codex(stderr="Odd - sk-***2\n", code=2))
+    assert odd.detail == "Odd"
     odd = cli_agents.check_codex_login("codex", run=_codex(stderr="error: unknown\n", code=2))
     assert not odd.known and odd.problem == cli_agents.NO_ANSWER and odd.detail == "error: unknown"
     silent = cli_agents.check_codex_login("codex", run=_codex(code=2))
@@ -635,8 +699,8 @@ def test_killing_the_tree_ends_the_child_and_what_it_started():
         process.wait(10)
 
 
-@windows_only
-def test_closing_the_job_ends_the_tree():
+def test_closing_the_tree_ends_it_on_every_system():
+    """Windows closes the job (KILL_ON_JOB_CLOSE); elsewhere the group gets SIGKILL."""
     tree = cli_agents.ProcessTree()
     process = subprocess.Popen([sys.executable, "-c", _PARENT], stdout=subprocess.PIPE,
                                **tree.popen_kwargs())
@@ -660,6 +724,56 @@ def test_an_unattached_tree_does_nothing():
     tree.kill()
     tree.close()
     assert tree.members() == frozenset()
+
+
+def test_nothing_is_killed_after_close(monkeypatch):
+    """A closed tree never signals its old process id, which may have been reused."""
+    killed = []
+    monkeypatch.setattr(cli_agents, "_kill_group", lambda pid: killed.append(("group", pid)))
+    monkeypatch.setattr(cli_agents.subprocess, "run",
+                        lambda argv, **kwargs: killed.append(("taskkill", argv)))
+    tree = cli_agents.ProcessTree()
+    tree.attach(type("Fake", (), {"pid": 4242})())  # no Windows handle: no job
+    assert tree.members() == frozenset((4242,))
+    tree.close()
+    # Outside Windows, close kills the group; on Windows without a job it kills nothing.
+    assert killed == ([] if sys.platform == "win32" else [("group", 4242)])
+    killed.clear()
+    tree.kill()
+    tree.close()
+    assert killed == [] and tree.members() == frozenset()
+    with pytest.raises(OSError):
+        tree.attach(type("Fake", (), {"pid": 4343})())
+
+
+def test_kill_and_close_from_two_threads():
+    import threading
+    for _ in range(5):
+        tree = cli_agents.ProcessTree()
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                   **tree.popen_kwargs())
+        try:
+            tree.attach(process)
+            start = threading.Barrier(2)
+            errors = []
+
+            def call(method):
+                try:
+                    start.wait(5)
+                    method()
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=call, args=(m,)) for m in (tree.kill, tree.close)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+            assert not errors and not any(t.is_alive() for t in threads)
+            assert process.wait(10) is not None
+        finally:
+            process.kill()
+            process.wait(10)
 
 
 def test_popen_arguments_for_this_system():

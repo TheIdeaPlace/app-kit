@@ -15,6 +15,7 @@ SCENARIO = sys.argv[1] if len(sys.argv) > 1 else ""
 lock = threading.Lock()
 initialized = False
 pair = []
+held = None
 
 
 def emit(message, partial=False):
@@ -99,6 +100,14 @@ for line in sys.stdin:
         emit({"id": request["id"], "result": page})
         continue
     # config/read and the rest: modes for protocol tests, otherwise an echo.
+    if held is not None:
+        # The answer "late" held back goes first: after its request timed out, and just
+        # before this one's.
+        emit({"id": held, "result": {"late": True}})
+        held = None
+    if mode == "late":
+        held = request["id"]
+        continue
     if mode == "hang":
         continue
     if mode == "pair":
@@ -131,14 +140,6 @@ for line in sys.stdin:
         continue
     if mode == "bad-result":
         emit({"id": request["id"], "result": ["private"]})
-        continue
-    if mode == "late":
-        delay = params.get("delay", 1.5)
-
-        def later(request_id=request["id"], delay=delay):
-            time.sleep(delay)
-            emit({"id": request_id, "result": {"late": True}})
-        threading.Thread(target=later, daemon=True).start()
         continue
     if mode == "grandchild":
         import subprocess

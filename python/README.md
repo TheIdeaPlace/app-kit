@@ -40,13 +40,13 @@ be tested on its own and used from any app.
   `check_codex_login` say how each is signed in, as plain data each app words itself, and
   `claude_uses_api_key` reads `apiKeySource` from Claude Code's `system/init` event.
   `ProcessTree` kills a child with everything it started: a Job Object on Windows, a process
-  group elsewhere. From The Chat Place; used by The Chat Place and Image Description Toolkit.
+  group elsewhere. From The Chat Place.
 
 - `codex_app_server`: a small read-only client for `codex app-server --listen stdio://`.
   `check_account` reads the account and says whether it's ChatGPT with the default model
   provider; `list_models` gives every model with its display name, reasoning efforts, default,
   hidden flag and input types. Every request times out, and closing always ends the process
-  tree. From The Chat Place; used by The Chat Place and Image Description Toolkit.
+  tree. From The Chat Place.
 
 ## Using it
 

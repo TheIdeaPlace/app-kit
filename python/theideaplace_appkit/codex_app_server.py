@@ -5,8 +5,8 @@ standard input and output. This client starts it with ``cli_agents.codex_child_e
 in a ``cli_agents.ProcessTree``, does the ``initialize`` handshake, and sends only the
 read-only requests in ``READ_ONLY_METHODS``. Notifications are ignored; a request from the
 server (an approval, a question) closes the connection, since a read-only client has nothing
-to grant. Every request times out, and closing always ends the process and everything it
-started.
+to grant. Every request times out, a ``cancel`` event stops one at once, and closing always
+ends the process and everything it started.
 
 Two things are built on it:
 
@@ -29,12 +29,13 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
 from . import __version__
-from .cli_agents import (MISSING, ProcessTree, codex_child_environment, find_codex,
-                         is_native_program)
+from .cli_agents import (MISSING, TASKKILL_SECONDS, UNREADABLE, ProcessTree,
+                         codex_child_environment, find_codex, is_native_program)
 
 #: How the app-server is started, after the program's path.
 APP_SERVER_ARGUMENTS: Tuple[str, ...] = ("app-server", "--listen", "stdio://")
@@ -42,6 +43,14 @@ APP_SERVER_ARGUMENTS: Tuple[str, ...] = ("app-server", "--listen", "stdio://")
 #: The requests this client sends. Nothing that starts a turn, changes settings or signs in.
 READ_ONLY_METHODS = frozenset({"account/read", "account/rateLimits/read", "config/read",
                                "model/list"})
+
+#: The longest ``CodexServerProcess.close`` waits for the process, and then for the thread
+#: reading its output, at each step.
+WAIT_SECONDS = 5
+
+#: The longest ``CodexAppServer.close`` waits for cleanup: above the worst case of
+#: ``CodexServerProcess.close`` (``taskkill``, two process waits, and the reader).
+CLOSE_SECONDS = TASKKILL_SECONDS + 3 * WAIT_SECONDS + 5
 
 
 class CodexRpcError(RuntimeError):
@@ -53,15 +62,26 @@ class CodexTimeout(CodexRpcError):
     dropped."""
 
 
+class CodexCancelled(CodexRpcError):
+    """The ``cancel`` event was set. The connection is closed."""
+
+
 class CodexServerProcess:
     """The app-server process and its pipes, with forced cleanup: ``close`` kills the whole
     process tree, waits for it, and closes both pipes, once.
 
-    From The Chat Place's ``platform_paths.CodexServerProcess``."""
+    ``reader_thread``, when set, is the thread reading ``stdout``. ``close`` waits up to
+    ``WAIT_SECONDS`` for it to see the pipe end before closing ``stdout``; if a descendant
+    that escaped the tree (see ``ProcessTree``) still holds the pipe, the stream is left to
+    the garbage collector rather than hang ``close`` on the reader's lock.
+
+    From The Chat Place's ``platform_paths.CodexServerProcess``, with the reader wait and a
+    guarded fallback kill."""
 
     def __init__(self, process, tree):
         self.process, self.tree = process, tree
         self.stdin, self.stdout = process.stdin, process.stdout
+        self.reader_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._closed = False
 
@@ -70,40 +90,50 @@ class CodexServerProcess:
             if self._closed:
                 return
             self._closed = True
+            failure = None
             # Kill the process group even if the parent has already exited; descendants
             # must not keep pipe readers or the app alive.
             try:
                 self.tree.kill()
-                self.process.wait(timeout=5)
+                self.process.wait(timeout=WAIT_SECONDS)
             except (OSError, subprocess.TimeoutExpired):
-                self.process.kill()
-                self.process.wait(timeout=5)
-            finally:
-                failure = None
                 try:
-                    self.tree.close()
-                except Exception as exc:  # noqa: BLE001 - reported after the pipes close
+                    self.process.kill()
+                    self.process.wait(timeout=WAIT_SECONDS)
+                except (OSError, subprocess.TimeoutExpired) as exc:
                     failure = exc
-                for stream in (self.stdin, self.stdout):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError as exc:
-                            # Killing a child during a buffered write makes stdin's final
-                            # flush fail (EINVAL on Windows, CPython bpo-35754). That's
-                            # harmless only once the child is gone and the pipe is closed.
-                            expected_flush = (stream is self.stdin and stream.closed
-                                              and self.process.poll() is not None
-                                              and (isinstance(exc, BrokenPipeError)
-                                                   or (sys.platform == "win32"
-                                                       and exc.errno == errno.EINVAL)))
-                            if not expected_flush and failure is None:
-                                failure = exc
-                        except Exception as exc:  # noqa: BLE001
-                            if failure is None:
-                                failure = exc
-                if failure is not None:
-                    raise failure
+            try:
+                self.tree.close()
+            except Exception as exc:  # noqa: BLE001 - reported after the pipes close
+                failure = failure or exc
+            reader = self.reader_thread
+            reading_here = reader is threading.current_thread()
+            if reader is not None and not reading_here:
+                reader.join(WAIT_SECONDS)
+            streams = [self.stdin]
+            # Called from the reader itself, it isn't inside readline.
+            if reader is None or reading_here or not reader.is_alive():
+                streams.append(self.stdout)
+            for stream in streams:
+                if stream is None:
+                    continue
+                try:
+                    stream.close()
+                except OSError as exc:
+                    # Killing a child during a buffered write makes stdin's final flush fail
+                    # (EINVAL on Windows, CPython bpo-35754). That's harmless only once the
+                    # child is gone and the pipe is closed.
+                    expected_flush = (stream is self.stdin and stream.closed
+                                      and self.process.poll() is not None
+                                      and (isinstance(exc, BrokenPipeError)
+                                           or (sys.platform == "win32"
+                                               and exc.errno == errno.EINVAL)))
+                    if not expected_flush:
+                        failure = failure or exc
+                except Exception as exc:  # noqa: BLE001
+                    failure = failure or exc
+            if failure is not None:
+                raise failure
 
 
 def start_app_server(executable: Optional[str] = None) -> CodexServerProcess:
@@ -124,7 +154,10 @@ def start_app_server(executable: Optional[str] = None) -> CodexServerProcess:
     try:
         tree.attach(process)
     except Exception:
-        owned.close()
+        try:
+            owned.close()
+        except Exception:  # noqa: BLE001 - the attach failure is the one to report
+            pass
         raise
     return owned
 
@@ -144,13 +177,16 @@ class CodexAppServer:
         with CodexAppServer(client_name="myapp", client_title="My App") as server:
             account = server.request("account/read", {"refreshToken": True})
 
-    Requests from several threads are matched to their answers by id. ``timeout`` bounds
-    the handshake and each request. ``start`` (``start_app_server`` by default) is for tests:
-    it's called with ``executable`` and returns an object with ``stdin``, ``stdout`` and
-    ``close()``.
+    Requests from several threads are matched to their answers by id. ``timeout`` bounds the
+    handshake and each request; ``cancel``, a ``threading.Event``, ends a wait at once
+    (handshake included) and closes the connection, so an app that's quitting doesn't wait.
+    ``close`` never raises: a cleanup that failed shows in ``cleanup_failed``. ``start``
+    (``start_app_server`` by default) is for tests: it's called with ``executable`` and
+    returns an object with ``stdin``, ``stdout`` and ``close()``.
 
     From The Chat Place's ``providers/codex_rpc.ReadOnlyCodexConnection``, without its turn,
-    event and approval handling."""
+    event and approval handling. A late answer to a timed-out request is recognized by its
+    id (at most the last one sent, and not pending) rather than kept in a set."""
 
     MAX_FRAME = 32 * 1024 * 1024
     MAX_REQUEST = 64 * 1024
@@ -158,24 +194,29 @@ class CodexAppServer:
 
     def __init__(self, executable: Optional[str] = None, *, timeout: float = 20.0,
                  client_name: str = "theideaplace-appkit", client_title: str = "",
-                 client_version: str = __version__, start=None):
+                 client_version: str = __version__, cancel: Optional[threading.Event] = None,
+                 start=None):
         if timeout <= 0:
             raise ValueError("Codex request timeout must be positive")
         self._timeout = timeout
+        self._cancel = cancel
         self._lock = threading.Lock()
         self._pending: Dict[int, _Pending] = {}
-        self._abandoned = set()
         self._next_id = 0
         self._closed = False
         self._failure: Optional[CodexRpcError] = None
         self._cleanup_done = threading.Event()
         self._cleanup_failed = False
         self._outgoing: queue.Queue = queue.Queue()
-        self._process = (start or start_app_server)(executable)
         self._reader = threading.Thread(target=self._read, name="codex-app-server-read",
                                         daemon=True)
         self._writer = threading.Thread(target=self._write, name="codex-app-server-write",
                                         daemon=True)
+        if cancel is not None and cancel.is_set():
+            raise CodexCancelled("Codex check cancelled")
+        self._process = (start or start_app_server)(executable)
+        if hasattr(self._process, "reader_thread"):
+            self._process.reader_thread = self._reader
         self._reader.start()
         self._writer.start()
         try:
@@ -193,6 +234,12 @@ class CodexAppServer:
         with self._lock:
             return self._closed
 
+    @property
+    def cleanup_failed(self) -> bool:
+        """True once ``close`` (or a lost connection) couldn't confirm the process and its
+        pipes were cleaned up in ``CLOSE_SECONDS``, or cleanup raised."""
+        return self._cleanup_failed
+
     def __enter__(self):
         return self
 
@@ -202,22 +249,22 @@ class CodexAppServer:
     def request(self, method: str, params: dict) -> dict:
         """Send one of ``READ_ONLY_METHODS`` and return its ``result``. Raises ValueError for
         any other method or a request too large, ``CodexTimeout`` when no answer comes in
-        time, and ``CodexRpcError`` for an error answer (with ``rpc_code``) or a lost
-        connection."""
+        time, ``CodexCancelled`` when ``cancel`` is set, and ``CodexRpcError`` for an error
+        answer (with ``rpc_code``) or a lost connection."""
         if method not in READ_ONLY_METHODS:
             raise ValueError("Method is not supported by the read-only Codex connection")
         return self._request(method, params)
 
     def close(self) -> None:
-        """End the process and everything it started, and wait for that. Safe to call more
-        than once and from several threads. Raises CodexRpcError if cleanup failed."""
+        """End the process and everything it started, waiting up to ``CLOSE_SECONDS``. Never
+        raises; see ``cleanup_failed``. Safe to call more than once and from several
+        threads; a second call returns once the first's cleanup is done."""
         self._fail("Codex connection closed")
-        done = self._cleanup_done.wait(10)
+        if not self._cleanup_done.wait(CLOSE_SECONDS):
+            self._cleanup_failed = True
         for thread in (self._reader, self._writer):
-            if thread is not threading.current_thread():
-                thread.join(5)
-        if not done or self._cleanup_failed:
-            raise CodexRpcError("Codex process cleanup failed")
+            if thread.is_alive() and thread is not threading.current_thread():
+                thread.join(WAIT_SECONDS)
 
     # -- the wire --
 
@@ -234,25 +281,39 @@ class CodexAppServer:
                 raise self._failure or CodexRpcError("Codex connection closed")
             self._outgoing.put(payload)
 
+    def _wait(self, pending: _Pending) -> bool:
+        """Wait for an answer, the timeout, or ``cancel``. True when answered (or failed)."""
+        if self._cancel is None:
+            return pending.ready.wait(self._timeout)
+        deadline = time.monotonic() + self._timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if pending.ready.wait(max(0.0, min(0.05, remaining))):
+                return True
+            if self._cancel.is_set():
+                self._fail("Codex check cancelled", CodexCancelled)
+                return True
+            if remaining <= 0:
+                return False
+
     def _request(self, method, params) -> dict:
         if not isinstance(params, dict):
             raise ValueError("Codex request parameters must be an object")
         pending = _Pending()
         with self._lock:
             if self._closed:
-                raise CodexRpcError("Codex connection closed")
+                raise self._failure or CodexRpcError("Codex connection closed")
             if len(self._pending) >= self.MAX_PENDING:
                 raise CodexRpcError("Too many pending Codex requests")
+            payload = self._encode({"id": self._next_id + 1, "method": method,
+                                    "params": params})
             self._next_id += 1
+            self._pending[self._next_id] = pending
             request_id = self._next_id
-            payload = self._encode({"id": request_id, "method": method, "params": params})
-            self._pending[request_id] = pending
             self._outgoing.put(payload)
-        if not pending.ready.wait(self._timeout):
+        if not self._wait(pending):
             with self._lock:
                 expired = self._pending.pop(request_id, None) is pending
-                if expired:
-                    self._abandoned.add(request_id)
             if expired:
                 raise CodexTimeout("Codex request timed out")
         if pending.error is not None:
@@ -295,11 +356,12 @@ class CodexAppServer:
         if type(request_id) is not int or request_id <= 0:
             raise ValueError("Invalid response id")
         with self._lock:
-            if self._closed or request_id in self._abandoned:
-                self._abandoned.discard(request_id)
-                return  # a late answer can't bring back a timed-out request
+            if self._closed:
+                return
             pending = self._pending.get(request_id)
             if pending is None:
+                if request_id <= self._next_id:
+                    return  # a late answer to a timed-out request
                 raise ValueError("Unknown response id")
             if "error" in message and "result" not in message:
                 details = message.get("error")
@@ -313,12 +375,12 @@ class CodexAppServer:
             del self._pending[request_id]
             pending.ready.set()
 
-    def _fail(self, reason: str) -> None:
+    def _fail(self, reason: str, kind=CodexRpcError) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            self._failure = CodexRpcError(reason)
+            self._failure = kind(reason)
             for pending in self._pending.values():
                 pending.error = self._failure
                 pending.ready.set()
@@ -326,10 +388,18 @@ class CodexAppServer:
             self._outgoing.put(None)
         try:
             self._process.close()
-        except Exception:  # noqa: BLE001 - reported by close() without the details
+        except Exception:  # noqa: BLE001 - reported as cleanup_failed, without the details
             self._cleanup_failed = True
         finally:
             self._cleanup_done.set()
+
+
+def _close_quietly(connection) -> None:
+    """Close a connection without letting a cleanup failure replace what was read."""
+    try:
+        connection.close()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # -- The account ----------------------------------------------------------------------------
@@ -345,10 +415,8 @@ def is_chatgpt_account(result) -> bool:
             and result.get("requiresOpenaiAuth") is True)
 
 
-#: ``CodexAccount.problem`` when the app-server couldn't be asked or failed.
+#: ``CodexAccount.problem`` when the app-server couldn't be asked, failed or was cancelled.
 FAILED = "failed"
-#: ``CodexAccount.problem`` when its answer couldn't be read.
-UNREADABLE = "unreadable"
 
 
 @dataclass(frozen=True)
@@ -358,8 +426,8 @@ class CodexAccount:
     ``account_type`` is what Codex said ("chatgpt", "apiKey", or another), or "" when not
     signed in. ``settings_problem`` is True for a ChatGPT sign-in whose settings use another
     model provider, which wouldn't run on the subscription. ``known`` is False when Codex
-    couldn't be asked; ``problem`` is then ``MISSING``, ``FAILED`` or ``UNREADABLE``, and
-    ``detail`` holds this module's error text.
+    couldn't be asked; ``problem`` is then ``cli_agents.MISSING``, ``FAILED`` or
+    ``cli_agents.UNREADABLE``, and ``detail`` holds this module's error text.
 
     From The Chat Place's ``codex_signin.SignIn``, without its wording."""
 
@@ -392,25 +460,33 @@ def account_status(answer, executable: str = "") -> CodexAccount:
     return CodexAccount(False, executable=executable, problem=UNREADABLE)
 
 
+def _connect(executable, timeout, client_name, client_title, cancel, connection_factory):
+    if connection_factory is not None:
+        return connection_factory(executable)
+    return CodexAppServer(executable, timeout=timeout, client_name=client_name,
+                          client_title=client_title, cancel=cancel)
+
+
 def check_account(executable: Optional[str] = None, *, timeout: float = 20.0,
                   client_name: str = "theideaplace-appkit", client_title: str = "",
+                  cancel: Optional[threading.Event] = None,
                   connection_factory=None) -> CodexAccount:
     """Start the app-server, send ``account/read`` with ``{"refreshToken": true}``, close it,
-    and say how Codex is signed in. ``executable`` defaults to ``find_codex()``.
-    ``connection_factory`` (``CodexAppServer`` by default) is for tests.
+    and say how Codex is signed in. The answer stands even if cleanup then fails.
+    ``executable`` defaults to ``find_codex()``; ``cancel`` ends the check at once, as
+    ``FAILED``. ``connection_factory`` (``CodexAppServer`` by default) is for tests.
 
     From The Chat Place's ``codex_signin.check``."""
     executable = executable or find_codex()
     if not executable:
         return CodexAccount(False, problem=MISSING)
     try:
-        if connection_factory is None:
-            connection = CodexAppServer(executable, timeout=timeout, client_name=client_name,
-                                        client_title=client_title)
-        else:
-            connection = connection_factory(executable)
-        with connection:
+        connection = _connect(executable, timeout, client_name, client_title, cancel,
+                              connection_factory)
+        try:
             answer = connection.request("account/read", {"refreshToken": True})
+        finally:
+            _close_quietly(connection)
     except Exception as exc:  # noqa: BLE001 - this module's errors never hold server text
         return CodexAccount(False, executable=executable, problem=FAILED,
                             detail=str(exc).strip() or type(exc).__name__)
@@ -457,7 +533,7 @@ def read_models(connection, include_hidden: bool = False) -> Tuple[CodexModel, .
 
     The list says what Codex offers, not what the account is entitled to.
 
-    From The Chat Place's ``providers/codex_models.read_models``."""
+    From The Chat Place's ``providers/codex_models.read_models``, with ``include_hidden``."""
     models, cursors, names, ids = [], set(), set(), set()
     cursor = None
     for _ in range(100):
@@ -507,17 +583,18 @@ def read_models(connection, include_hidden: bool = False) -> Tuple[CodexModel, .
 
 def list_models(executable: Optional[str] = None, *, include_hidden: bool = False,
                 timeout: float = 20.0, client_name: str = "theideaplace-appkit",
-                client_title: str = "", connection_factory=None) -> Tuple[CodexModel, ...]:
-    """Start the app-server, read every model with ``read_models``, and close it. Raises
-    OSError when Codex isn't found, and CodexRpcError when it fails or times out.
-    ``executable`` defaults to ``find_codex()``; ``connection_factory`` is for tests."""
+                client_title: str = "", cancel: Optional[threading.Event] = None,
+                connection_factory=None) -> Tuple[CodexModel, ...]:
+    """Start the app-server, read every model with ``read_models``, and close it; the list
+    stands even if cleanup then fails. Raises OSError when Codex isn't found, and
+    CodexRpcError when it fails, times out or is cancelled with ``cancel``. ``executable``
+    defaults to ``find_codex()``; ``connection_factory`` is for tests."""
     executable = executable or find_codex()
     if not executable:
         raise OSError("Codex isn't installed, or isn't a native program.")
-    if connection_factory is None:
-        connection = CodexAppServer(executable, timeout=timeout, client_name=client_name,
-                                    client_title=client_title)
-    else:
-        connection = connection_factory(executable)
-    with connection:
+    connection = _connect(executable, timeout, client_name, client_title, cancel,
+                          connection_factory)
+    try:
         return read_models(connection, include_hidden=include_hidden)
+    finally:
+        _close_quietly(connection)

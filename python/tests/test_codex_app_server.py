@@ -94,13 +94,26 @@ def test_an_error_answer_keeps_the_connection(server):
 
 def test_a_timeout_leaves_the_connection_usable_and_drops_the_late_answer(server):
     start, owned = server
-    with CodexAppServer(start=start, timeout=0.5) as connection:
+    # A generous timeout for the handshake, then a short one for the request that times out.
+    with CodexAppServer(start=start, timeout=30) as connection:
+        connection._timeout = 0.3
         with pytest.raises(CodexTimeout, match="timed out"):
-            connection.request("config/read", {"mode": "late", "delay": 1.5})
+            connection.request("config/read", {"mode": "late"})
         assert owned[0].process.poll() is None and not connection.closed
-        time.sleep(1.5)  # the late answer arrives and is dropped
+        connection._timeout = 30
+        # The fake sends the held answer just before this one's: it's dropped, not taken
+        # for an unknown id, and this request gets its own answer.
         assert connection.request("config/read", {}) == {"echo": {}}
-        assert not connection.closed and not connection._abandoned
+        assert not connection.closed and not connection._pending
+
+
+def test_an_answer_to_an_id_never_sent_ends_the_connection(server):
+    start, owned = server
+    with CodexAppServer(start=start) as connection:
+        connection._receive({"id": 1, "result": {"handshake": "late"}})  # sent: ignored
+        assert not connection.closed
+        with pytest.raises(ValueError, match="Unknown response id"):
+            connection._receive({"id": connection._next_id + 1, "result": {}})
 
 
 def test_close_wakes_a_waiting_request_at_once(server):
@@ -159,6 +172,114 @@ def test_a_hung_handshake_times_out_and_ends_the_process(server):
 def test_a_bad_timeout_is_refused():
     with pytest.raises(ValueError):
         CodexAppServer(timeout=0, start=lambda executable: pytest.fail("started"))
+
+
+def test_cancel_ends_a_hung_handshake_at_once(server):
+    """An app quitting mid-check doesn't wait for the timeout."""
+    import threading
+    start, owned = server
+    cancel = threading.Event()
+    timer = threading.Timer(0.3, cancel.set)
+    timer.start()
+    began = time.monotonic()
+    try:
+        with pytest.raises(codex_app_server.CodexCancelled):
+            CodexAppServer("hang-init", start=start, timeout=60, cancel=cancel)
+    finally:
+        timer.cancel()
+    assert time.monotonic() - began < 15
+    assert _ended(owned[0])
+
+
+def test_cancel_ends_a_request_and_a_set_cancel_starts_nothing(server):
+    import threading
+    start, owned = server
+    cancel = threading.Event()
+    with CodexAppServer(start=start, timeout=60, cancel=cancel) as connection:
+        timer = threading.Timer(0.3, cancel.set)
+        timer.start()
+        with pytest.raises(codex_app_server.CodexCancelled):
+            connection.request("config/read", {"mode": "hang"})
+        assert connection.closed
+    assert _ended(owned[0])
+    with pytest.raises(codex_app_server.CodexCancelled):
+        CodexAppServer(start=lambda executable: pytest.fail("started"), cancel=cancel)
+    status = codex_app_server.check_account("x", cancel=cancel, connection_factory=lambda e:
+                                            CodexAppServer(e, start=start, cancel=cancel))
+    assert status.problem == codex_app_server.FAILED and "cancelled" in status.detail
+
+
+def _failing_close(start):
+    """``start``, but the process's first close raises after really cleaning up."""
+    def wrapped(executable):
+        child = start(executable)
+        real = child.close
+        raised = []
+
+        def close():
+            real()
+            if not raised:
+                raised.append(True)
+                raise OSError("cleanup failed")
+        child.close = close
+        return child
+    return wrapped
+
+
+def test_a_cleanup_failure_inside_with_doesnt_raise(server):
+    start, owned = server
+    with CodexAppServer(start=_failing_close(start)) as connection:
+        answer = connection.request("config/read", {"n": 1})
+    assert answer == {"echo": {"n": 1}}
+    assert connection.closed and connection.cleanup_failed
+    connection.close()  # a second close is a no-op
+    assert _ended(owned[0])
+
+
+def test_a_cleanup_failure_doesnt_replace_a_real_error(server):
+    start, _ = server
+    with pytest.raises(CodexRpcError, match="request failed"):
+        with CodexAppServer(start=_failing_close(start)) as connection:
+            connection.request("config/read", {"mode": "error"})
+    with pytest.raises(CodexRpcError, match="request failed"):
+        CodexAppServer("bad-init", start=_failing_close(start))
+
+
+class _BadClose:
+    """A connection whose close raises, as a factory might give."""
+
+    def __init__(self, answers):
+        self.answers = iter(answers)
+        self.closes = 0
+
+    def request(self, method, params):
+        return next(self.answers)
+
+    def close(self):
+        self.closes += 1
+        raise RuntimeError("cleanup failed")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def test_check_account_and_list_models_keep_what_they_read_when_close_fails(server):
+    start, _ = server
+    real = codex_app_server.check_account(
+        "default", connection_factory=lambda e: CodexAppServer(e, start=_failing_close(start)))
+    assert real.usable
+    bad = _BadClose([{"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True}])
+    assert codex_app_server.check_account("codex", connection_factory=lambda e: bad).usable
+    assert bad.closes == 1
+    bad = _BadClose([{"data": [model()], "nextCursor": None}])
+    models = codex_app_server.list_models("codex", connection_factory=lambda e: bad)
+    assert [m.model for m in models] == ["model-one"] and bad.closes == 1
+    models = codex_app_server.list_models(
+        "default", connection_factory=lambda e: CodexAppServer(e, start=_failing_close(start)))
+    assert [m.model for m in models] == ["gpt-one", "gpt-two"]
 
 
 def test_killing_the_connection_ends_what_the_server_started(server):
@@ -265,17 +386,31 @@ def test_check_account_through_a_real_app_server(server, scenario, signed_in, ki
     assert all(_ended(child) for child in owned)
 
 
-@pytest.mark.parametrize("scenario", ["account-hang", "account-server-request", "account-exit",
-                                      "hang-init"])
-def test_check_account_failures_end_the_process(server, scenario):
+@pytest.mark.parametrize("scenario,said", [
+    ("account-hang", "Codex request timed out"),
+    ("account-server-request", "Codex returned an invalid protocol message"),
+    ("account-exit", "Codex connection closed"),
+])
+def test_check_account_failures_end_the_process(server, scenario, said):
+    """Each fails for its own reason, after a handshake with time to spare."""
     start, owned = server
 
     def factory(executable):
-        return CodexAppServer(executable, start=start, timeout=0.5)
+        connection = CodexAppServer(executable, start=start, timeout=30)
+        connection._timeout = 0.5
+        return connection
 
     status = codex_app_server.check_account(scenario, connection_factory=factory)
     assert not status.known and status.problem == codex_app_server.FAILED
-    assert status.detail and "private" not in status.detail
+    assert status.detail == said
+    assert all(_ended(child) for child in owned)
+
+
+def test_check_account_with_a_hung_handshake(server):
+    start, owned = server
+    status = codex_app_server.check_account("hang-init", connection_factory=lambda e:
+                                            CodexAppServer(e, start=start, timeout=0.5))
+    assert (status.problem, status.detail) == (codex_app_server.FAILED, "Codex request timed out")
     assert all(_ended(child) for child in owned)
 
 

@@ -41,7 +41,8 @@ INSTALL_PS1 = "irm https://claude.ai/install.ps1 | iex"
 INSTALL_CMD = ("curl -fsSL https://claude.ai/install.cmd -o install.cmd && install.cmd "
                "&& del install.cmd")
 
-#: ``ClaudeLookup.reason`` when the only ``claude`` is an old npm install, a script.
+#: ``ClaudeLookup.reason`` when the only ``claude`` isn't a native program: usually an old npm
+#: install, which runs as a script.
 CLAUDE_IS_SCRIPT = "script"
 #: ``ClaudeLookup.reason`` when no ``claude`` was found at all.
 CLAUDE_NOT_FOUND = "not_found"
@@ -52,8 +53,9 @@ class ClaudeLookup:
     """Where ``claude`` is, or why it can't be used.
 
     ``path`` is the native program, or None. ``reason`` is "" when it was found,
-    ``CLAUDE_IS_SCRIPT`` when the only one is an older npm install that runs as a script (its
-    path is in ``refused``), or ``CLAUDE_NOT_FOUND``. Each app words these itself.
+    ``CLAUDE_IS_SCRIPT`` when the only one on the PATH isn't a native program, usually an
+    older npm install that runs as a script (its path is in ``refused``), or
+    ``CLAUDE_NOT_FOUND``. Each app words these itself.
 
     From The Chat Place's ``platform_paths.ClaudeLookup``, without its app-specific text.
     """
@@ -121,7 +123,7 @@ def _native_behind_shim(script: str) -> Optional[str]:
     if not match:
         return None
     exe = Path(script).parent / match.group(1).replace("\\", "/")
-    return str(exe) if exe.is_file() else None
+    return str(exe) if is_native_program(str(exe)) else None
 
 
 def _is_node_script(path: str) -> bool:
@@ -140,27 +142,30 @@ def _is_node_script(path: str) -> bool:
 def find_claude(which=None, native_candidates=None) -> ClaudeLookup:
     """Find the native ``claude`` executable.
 
-    The one on the PATH is used if it's a program. A ``claude.cmd`` / ``.bat`` / ``.ps1``
-    (the npm install) is never run: the native program a newer npm shim starts is used
-    instead, if there is one. Otherwise the folders in ``claude_native_candidates`` are
-    looked in. ``which`` (``shutil.which`` by default) and ``native_candidates`` are for
-    tests.
+    The one on the PATH is used if it's a native program (``is_native_program``). A
+    ``claude.cmd`` / ``.bat`` / ``.ps1`` (the npm install) is never run: the native program a
+    newer npm shim starts is used instead, if there is one. Otherwise the folders in
+    ``claude_native_candidates`` are looked in. A shell-script wrapper, a Node script or an
+    empty file is never returned. ``which`` (``shutil.which`` by default) and
+    ``native_candidates`` are for tests.
 
-    From The Chat Place's ``platform_paths.find_claude``."""
+    From The Chat Place's ``platform_paths.find_claude``, which accepted any file that wasn't
+    a ``.cmd``/``.bat``/``.ps1`` or a Node script; this checks for a native program as
+    ``find_codex`` does."""
     import shutil
 
     which = which or shutil.which
     if native_candidates is None:
         native_candidates = claude_native_candidates()
     found = which("claude")
-    if found and not found.lower().endswith(SCRIPT_SUFFIXES) and not _is_node_script(found):
+    if found and is_native_program(found):
         return ClaudeLookup(found)
     if found and found.lower().endswith(SCRIPT_SUFFIXES):
         native = _native_behind_shim(found)
         if native:
             return ClaudeLookup(native)
     for candidate in native_candidates:
-        if Path(candidate).is_file() and not _is_node_script(str(candidate)):
+        if is_native_program(str(candidate)):
             return ClaudeLookup(str(candidate))
     if found:
         return ClaudeLookup(None, CLAUDE_IS_SCRIPT, found)
@@ -450,7 +455,7 @@ class ClaudeSignIn:
 
 
 #: Line starts where a JSON object may begin, after an optional byte-order mark.
-_LINE_STARTS = re.compile(r"^[﻿ \t]*\{", re.MULTILINE)
+_LINE_STARTS = re.compile(r"^[\ufeff \t]*\{", re.MULTILINE)
 #: Terminal control codes: CSI ("ESC [2G"), OSC (a window title, ended by BEL or ESC \) and
 #: other escapes ("ESC 7", "ESC ( B"). JSON can't hold a raw ESC, so none of an answer is lost.
 _TERMINAL_CODES = re.compile(
@@ -486,14 +491,14 @@ def _why_no_answer(out) -> Tuple[str, str]:
 
     From The Chat Place's ``signin._no_answer``, as data."""
     stdout, stderr = _plain(out.stdout or ""), _plain(out.stderr or "")
-    lines = (stderr or stdout).replace("﻿", "").splitlines()
+    lines = (stderr or stdout).replace("\ufeff", "").splitlines()
     said = next((line.strip() for line in lines if line.strip()), "")
     lowered = said.lower()
     if "unknown" in lowered and ("command" in lowered or "option" in lowered):
         return TOO_OLD, said[:200]
     if "{" in stdout:
         return UNREADABLE, f"exit code {out.returncode}"
-    return NO_ANSWER, said[:200]
+    return NO_ANSWER, said[:200] or f"exit code {out.returncode}"
 
 
 def check_claude_sign_in(executable: Optional[str] = None, run=subprocess.run,
@@ -533,25 +538,68 @@ def check_claude_sign_in(executable: Optional[str] = None, run=subprocess.run,
                         lookup=lookup)
 
 
+#: ``tokenSource`` values that are the subscription: a claude.ai sign-in, and the long-lived
+#: token ``claude setup-token`` makes from one. From The Chat Place's
+#: ``billing.SUBSCRIPTION_TOKEN_SOURCES``.
+CLAUDE_SUBSCRIPTION_TOKEN_SOURCES: Tuple[str, ...] = ("claude.ai", "CLAUDE_CODE_OAUTH_TOKEN")
+
+
+def _no_source(source) -> bool:
+    """From The Chat Place's ``billing._no_source``."""
+    return source is None or source in ("", "none")
+
+
+def _is_init_event(event) -> bool:
+    return (isinstance(event, dict) and event.get("type") == "system"
+            and event.get("subtype") == "init")
+
+
 def claude_api_key_source(event) -> Optional[str]:
     """The ``apiKeySource`` of a stream-json ``system/init`` event, or None for any other
     event or a missing value. On a subscription login it is "none"."""
-    if not isinstance(event, dict) or event.get("type") != "system" \
-            or event.get("subtype") != "init":
+    if not _is_init_event(event):
         return None
     source = event.get("apiKeySource")
     return source if isinstance(source, str) else None
 
 
-def claude_uses_api_key(source) -> bool:
-    """Whether an ``apiKeySource`` (or a whole ``system/init`` event) says Claude Code is about
-    to bill an API key instead of the subscription: anything but "none", "" or missing. A run
-    should be stopped before a message is sent when this is True.
+def claude_token_problem_source(account) -> Optional[str]:
+    """A ``tokenSource`` that isn't the subscription, or None. ``account`` is a dict holding
+    ``tokenSource``: a ``system/init`` event, or the ``account`` in Claude Code's answer to
+    ``initialize``. Missing, "", "none" and ``CLAUDE_SUBSCRIPTION_TOKEN_SOURCES`` are the
+    subscription (or no sign-in, which Claude Code refuses itself). Anything else, such as
+    ``ANTHROPIC_AUTH_TOKEN`` from a settings file's ``env``, or a source not known yet, is
+    returned: a token whose billing can't be checked.
 
-    From The Chat Place's ``claude_cli.api_key_problem``, as a yes or no."""
+    From The Chat Place's ``billing.token_problem_source``."""
+    source = account.get("tokenSource") if isinstance(account, dict) else None
+    if _no_source(source) or source in CLAUDE_SUBSCRIPTION_TOKEN_SOURCES:
+        return None
+    return source if isinstance(source, str) else repr(source)
+
+
+def claude_uses_api_key(source) -> Optional[bool]:
+    """Whether Claude Code is about to run off the subscription, so a run should be stopped
+    before a message is sent.
+
+    Given an ``apiKeySource`` string (or None), True for anything but "none", "" or missing.
+    Given a whole ``system/init`` event, True when its ``apiKeySource`` says so or its
+    ``tokenSource`` isn't the subscription (``claude_token_problem_source``). Given any other
+    dict, None: it can't tell.
+
+    This catches only what the init event shows. ``claude_child_environment`` removes
+    billing variables from the child's environment, but it can't reach settings files: an
+    ``env.ANTHROPIC_BASE_URL`` in Claude Code's settings still points it at another endpoint
+    without the init event saying so.
+
+    From The Chat Place's ``claude_cli.api_key_problem`` (as a yes or no) and
+    ``billing.token_problem_source``."""
     if isinstance(source, dict):
-        source = claude_api_key_source(source)
-    return not (source is None or source in ("", "none"))
+        if not _is_init_event(source):
+            return None
+        return (not _no_source(claude_api_key_source(source))
+                or claude_token_problem_source(source) is not None)
+    return not _no_source(source)
 
 
 # -- Codex sign-in, the plain way -----------------------------------------------------------
@@ -604,22 +652,24 @@ def check_codex_login(executable: Optional[str] = None, run=subprocess.run,
         return CodexLoginStatus(False, executable=executable, problem=NOT_STARTED,
                                 detail=str(exc))
     lines = [line.strip() for line in
-             _plain((out.stdout or "") + "\n" + (out.stderr or "")).replace("﻿", "")
+             _plain((out.stdout or "") + "\n" + (out.stderr or "")).replace("\ufeff", "")
              .splitlines() if line.strip()]
     for line in lines:
+        # "Logged in using an API key - sk-proj-***ABCDE": whatever the wording, nothing
+        # after " - " is kept, so no part of a key reaches ``text`` or ``detail``.
+        line = line.split(" - ", 1)[0].strip()
         lowered = line.lower()
         if lowered.startswith("not logged in"):
-            return CodexLoginStatus(True, text=line, executable=executable)
+            return CodexLoginStatus(True, text=line[:200], executable=executable)
         if lowered.startswith("logged in using chatgpt"):
-            return CodexLoginStatus(True, True, "chatgpt", line, executable)
+            return CodexLoginStatus(True, True, "chatgpt", line[:200], executable)
         if lowered.startswith("logged in using an api key"):
-            # The line goes on with part of the key; keep only what it is.
-            return CodexLoginStatus(True, True, "api_key", "Logged in using an API key",
-                                    executable)
+            return CodexLoginStatus(True, True, "api_key", line[:200], executable)
         if lowered.startswith("logged in"):
             return CodexLoginStatus(True, True, "other", line[:200], executable)
-    said = lines[-1][:200] if lines else f"exit code {out.returncode}"
-    return CodexLoginStatus(False, executable=executable, problem=NO_ANSWER, detail=said)
+    said = lines[-1].split(" - ", 1)[0].strip()[:200] if lines else ""
+    return CodexLoginStatus(False, executable=executable, problem=NO_ANSWER,
+                            detail=said or f"exit code {out.returncode}")
 
 
 # -- Process tree ---------------------------------------------------------------------------
@@ -636,8 +686,17 @@ class ProcessTree:
 
     The child is created suspended and only resumed once it is in the job, so nothing it
     starts can escape the job in between. If the job can't be set up the child is still
-    resumed, and ``kill`` falls back to ``taskkill /T /F``. Elsewhere the child gets its own
-    process group, and ``kill`` sends it SIGKILL.
+    resumed, and ``kill`` falls back to ``taskkill /T /F``.
+
+    Elsewhere the child gets its own process group. ``kill`` sends the group SIGKILL, and so
+    does ``close``, to match the job's kill-on-close. The limit on macOS and Linux: a
+    descendant that leaves the group (``setsid``, ``setpgid``, a daemon that double-forks)
+    isn't reached, and if it still holds the child's stdout, a reader of that pipe doesn't
+    see it end. ``codex_app_server`` allows for that by not waiting on its reader forever.
+
+    ``close`` is final: after it, ``kill`` and ``close`` do nothing, so a process id that may
+    have been reused is never signalled. ``kill`` and ``close`` may be called from different
+    threads.
 
     Use::
 
@@ -648,9 +707,14 @@ class ProcessTree:
         tree.kill()    # to cancel
         tree.close()   # always, when done
 
-    From The Chat Place's ``platform_paths.ProcessTree``."""
+    From The Chat Place's ``platform_paths.ProcessTree``, with a lock, ``close`` being final,
+    a group kill on ``close`` outside Windows, and a time limit on ``taskkill``."""
 
     def __init__(self) -> None:
+        import threading
+
+        self._lock = threading.Lock()
+        self._closed = False
         self._job = None
         self._pid: Optional[int] = None
 
@@ -665,18 +729,22 @@ class ProcessTree:
     def attach(self, process) -> None:
         """Put a (suspended) child into the job, then let it run. Raises OSError if a real
         Windows child can't be resumed, after killing it, so nothing waits on a process that
-        never started."""
-        self._pid = getattr(process, "pid", None)
+        never started. Raises OSError after ``close``."""
+        pid = getattr(process, "pid", None)
         handle = getattr(process, "_handle", None)
-        if sys.platform != "win32" or not isinstance(self._pid, int) or handle is None:
-            return
-        try:
-            self._job = _create_kill_on_close_job()
-            if self._job is not None and not _assign_to_job(self._job, int(handle)):
-                _close_handle(self._job)
+        with self._lock:
+            if self._closed:
+                raise OSError("This process tree is closed.")
+            self._pid = pid if isinstance(pid, int) else None
+            if sys.platform != "win32" or self._pid is None or handle is None:
+                return
+            try:
+                self._job = _create_kill_on_close_job()
+                if self._job is not None and not _assign_to_job(self._job, int(handle)):
+                    _close_handle(self._job)
+                    self._job = None
+            except Exception:  # noqa: BLE001 - fall back to taskkill
                 self._job = None
-        except Exception:  # noqa: BLE001 - fall back to taskkill
-            self._job = None
         if not _resume_process(int(handle)):
             try:
                 process.kill()
@@ -685,34 +753,59 @@ class ProcessTree:
             raise OSError("Couldn't start the program (it could not be resumed).")
 
     def kill(self) -> None:
-        """End the child and everything it started."""
-        if self._pid is None:
-            return
-        if sys.platform == "win32":
-            if self._job is not None and _kernel32().TerminateJobObject(self._job, 1):
+        """End the child and everything it started. Does nothing after ``close``."""
+        with self._lock:
+            if self._closed or self._pid is None:
                 return
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self._pid)],
-                           capture_output=True, creationflags=hidden_window_flags())
-            return
-        import signal
-
-        try:
-            os.killpg(self._pid, signal.SIGKILL)
-        except OSError:
-            pass
+            if sys.platform == "win32":
+                if self._job is not None and _kernel32().TerminateJobObject(self._job, 1):
+                    return
+                try:
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(self._pid)],
+                                   capture_output=True, timeout=TASKKILL_SECONDS,
+                                   creationflags=hidden_window_flags())
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                return
+            _kill_group(self._pid)
 
     def members(self) -> frozenset:
         """The processes in this tree now, as far as can be told: the job's on Windows,
-        otherwise only the one started."""
-        own = frozenset() if self._pid is None else frozenset((self._pid,))
-        job = self._job
-        return own | _job_process_ids(job) if job is not None else own
+        otherwise only the one started. Empty after ``close``."""
+        with self._lock:
+            own = frozenset() if self._pid is None else frozenset((self._pid,))
+            job = self._job
+            return own | _job_process_ids(job) if job is not None else own
 
     def close(self) -> None:
-        """Close the job. KILL_ON_JOB_CLOSE ends anything still in it."""
-        if self._job is not None:
-            _close_handle(self._job)
-            self._job = None
+        """End anything still in the tree and let go of it: closing the job (whose
+        KILL_ON_JOB_CLOSE ends what's in it) on Windows, a SIGKILL to the process group
+        elsewhere. On Windows without a job, nothing is killed here: ``taskkill`` by process
+        id could reach a process that took a finished child's id. Safe to call twice."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            job, pid = self._job, self._pid
+            self._job = self._pid = None
+            if job is not None:
+                _close_handle(job)
+            elif pid is not None and sys.platform != "win32":
+                _kill_group(pid)
+
+
+#: The longest ``ProcessTree.kill`` waits for ``taskkill``, when Windows gave no job.
+TASKKILL_SECONDS = 10
+
+
+def _kill_group(pid: int) -> None:
+    """SIGKILL the process group ``pid`` leads, if it still exists."""
+    import signal
+
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
 
 
 _K32 = None
