@@ -41,7 +41,20 @@ def test_every_price_is_whole():
 
 
 def test_checked_date():
-    assert prices.checked() == "2026-12-14"
+    assert prices.checked() == "2026-12-21"
+
+
+def test_claude_5_6_models_cost_what_5_5_did():
+    """Opus 5.6 and Sonnet 5.6 came out on 12/21/2026 at the 5.5 rates, cache rates included."""
+    for new, old, name in (("claude-opus-5-6", "claude-opus-5-5", "Claude Opus 5.6"),
+                           ("claude-sonnet-5-6", "claude-sonnet-5-5", "Claude Sonnet 5.6")):
+        p, q = prices.rates_for(new), prices.rates_for(old)
+        assert p.page_name == name
+        assert (p.input, p.cached_input, p.cache_write, p.output) == \
+            (q.input, q.cached_input, q.cache_write, q.output)
+    assert prices.estimate("claude-opus-5-6", 1_000_000, 1_000_000) == Decimal(24)
+    assert prices.estimate("claude-sonnet-5-6", 1_000_000, 1_000_000) == Decimal(12)
+    assert prices.rates_for("claude-sonnet-5-6-20261221") == prices.rates_for("claude-sonnet-5-6")
 
 
 def test_no_per_token_charge_is_image_description_toolkits():
