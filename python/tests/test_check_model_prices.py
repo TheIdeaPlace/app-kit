@@ -23,7 +23,7 @@ def _page(name):
     return (FIXTURES / name).read_text(encoding="utf-8")
 
 
-ANTHROPIC_NOW = _page("anthropic-pricing-2026-12-14.md")
+ANTHROPIC_NOW = _page("anthropic-pricing-2026-12-21.md")
 OPENAI_NOW = _page("openai-pricing-2026-12-14.md")
 
 
@@ -38,6 +38,9 @@ def test_anthropic_page_is_read_from_the_model_pricing_table():
     assert page["Claude Mythos 5.2"]["input"] == D(8)             # link text kept
     assert page["Claude Opus 4.1"]["retired"] is True
     assert page["Claude Opus 5.5"]["retired"] is False
+    sonnet = page["Claude Sonnet 5.6"]                            # added 12/21/2026
+    assert (sonnet["input"], sonnet["cached_input"], sonnet["output"]) == \
+        (D(2), D("0.10"), D(10))
     haiku = page["Claude Haiku 5.5"]                              # the up-to-100K row
     assert (haiku["input"], haiku["output"]) == (D("0.10"), D("0.50"))
     assert haiku["long_context"] == {"above_tokens": 100_000, "input": D("0.50"),
@@ -82,7 +85,7 @@ def test_every_openai_price_matches_the_page():
 
 def test_the_whole_check_says_ok(tmp_path):
     out = tmp_path / "report.md"
-    code = checker.main(["--anthropic", str(FIXTURES / "anthropic-pricing-2026-12-14.md"),
+    code = checker.main(["--anthropic", str(FIXTURES / "anthropic-pricing-2026-12-21.md"),
                          "--openai", str(FIXTURES / "openai-pricing-2026-12-14.md"),
                          "--report", str(out)])
     assert code == 0
