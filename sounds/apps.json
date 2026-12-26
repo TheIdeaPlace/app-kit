@@ -54,7 +54,10 @@
         { "key": "Compacted", "label": "Conversation compacted", "sound": "compacted" },
         { "key": "PeerMessage", "label": "Message from another session", "sound": "peer" },
         { "key": "PromptSuggested", "label": "Prompt suggested", "sound": "suggested" },
-        { "key": "ListEnd", "label": "Reached the end of a list", "sound": "edge" }
+        { "key": "ListEnd", "label": "Reached the end of a list", "sound": "edge" },
+        { "key": "TopicNew", "label": "Moved into another topic", "sound": "topicnew" },
+        { "key": "TopicTop", "label": "Top of a topic", "sound": "topictop" },
+        { "key": "TopicBottom", "label": "Bottom of a topic", "sound": "topicbottom" }
       ]
     }
   }
