@@ -73,7 +73,8 @@ SOUNDS = {
 # an octave when you take it back),
 # answers (rising open fifths), needs you (one note fast three times, then a leap), something
 # went wrong (falling, a half-step bend, a waver), housekeeping (a chord settling: a conversation
-# compacted, a file written) and another session (a knock).
+# compacted, a file written), another session (a knock) and where you are in a list (from edge's A4:
+# nowhere further to go, a topic's top, its bottom; or opening out: another topic).
 TCP_SOUNDS = {
     # Work going on
     "tool": [(C7, 0.00, 0.8), (G7, 0.015, 1.0)],
@@ -121,6 +122,22 @@ TCP_SOUNDS = {
     # were too like the tool's to tell apart without listening for them.
     "write": [(A5, 0.00, 0.8), (CS6, 0.00, 0.7), (E5, 0.07, 1.0)],
     "peer": [(B5, 0.00, 1.0), (B5, 0.06, 0.85), (E5, 0.18, 0.9)],
+    # Where you are in a list, with edge. A chat can hold several topics, each starting with a title
+    # row; these play while arrowing, with a screen reader speaking the row, so they're soft and
+    # over in a quarter of a second.
+    # Into another topic, onto its title: from D4, where topicbottom came to rest, opening into a
+    # chord an octave and more above. It's compacted's chord into one note the other way round:
+    # that puts something away, this opens something. The only one of the family that isn't one
+    # note at a time.
+    "topicnew": [(D4, 0.00, 0.8), (D5, 0.06, 0.7), (FS5, 0.06, 0.7), (A5, 0.06, 0.8)],
+    # Up onto the title of the topic you're in: edge's A4, up past E5 and resting on it, a fifth
+    # above edge. F#5 and not G5 on the way: with G5 it came close to the answer's leap and settle.
+    "topictop": [(A4, 0.00, 0.7), (FS5, 0.04, 0.85), (E5, 0.08, 1.0)],
+    # Onto a topic's last message: edge's A4, down past D4 and up to rest on it, a fifth below
+    # edge. A sound that falls and stays down means something failed or was taken back; every one
+    # of those ends on its lowest note. This one ends stepping up: landed, not lost. B3 and not C4
+    # on the way: two low notes a step apart ring together as a flutter, which is trouble's.
+    "topicbottom": [(A4, 0.00, 0.7), (B3, 0.04, 0.8), (D4, 0.08, 1.0)],
 }
 
 # Sounds that happen often, or about something you aren't looking at, so they sit under speech
@@ -145,6 +162,10 @@ TCP_SOFT = {
     "aside": {"peak": 0.35},
     "write": {"peak": 0.30, "tail": 0.22},
     "asidefailed": {"peak": 0.35},
+    "topicnew": {"peak": 0.30, "tail": 0.18},
+    "topictop": {"peak": 0.30, "tail": 0.15},
+    # A little higher than its pair, since a low note sounds quieter at the same peak.
+    "topicbottom": {"peak": 0.36, "tail": 0.15},
 }
 
 #: Each app's set: (subfolder under the output, sounds, soft levels).

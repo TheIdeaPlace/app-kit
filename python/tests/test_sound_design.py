@@ -125,6 +125,35 @@ def test_a_reply_handed_on_is_related_to_the_reply_and_the_send_but_neither():
         assert not alike(tcp["handon"], tcp[other], NORMAL), other
 
 
+def test_the_topic_sounds_are_a_family_with_the_end_of_a_list():
+    """A chat's topics: its top and bottom start on edge's note and rest a fifth either side of it,
+    and moving into another topic starts where the bottom came to rest and opens into a chord. All
+    are heard while arrowing, under speech, so they're soft and over within a quarter of a second."""
+    tcp, soft = gen.TCP_SOUNDS, gen.TCP_SOFT
+    edge = tcp["edge"][0][0]
+    top, bottom = shape(tcp["topictop"])[0], shape(tcp["topicbottom"])[0]
+    assert top[0] == bottom[0] == edge
+    assert top[-1] - edge == edge - bottom[-1] == 7
+    assert min(top) == edge == max(bottom)   # one goes only up from edge's note, the other only down
+    first = [n for n, start, _ in tcp["topicnew"] if start == 0]
+    chord = [n for n, start, _ in tcp["topicnew"] if start > 0]
+    assert first == [bottom[-1]] and len(chord) == 3 and min(chord) - first[0] == 12
+    for name in ("topicnew", "topictop", "topicbottom"):
+        seconds = max(start for _, start, _ in tcp[name]) + soft[name]["tail"]
+        assert seconds <= 0.25 and soft[name]["peak"] <= 0.36, name
+
+
+def test_the_bottom_of_a_topic_isnt_a_fall():
+    """Falling means something failed or was taken back, and every sound that says so ends on its
+    lowest note. The bottom of a topic is neither: it touches down and ends stepping up."""
+    falls = [gen.TCP_SOUNDS[n] for n in ("turnfailed", "notsent", "asidefailed", "queuedelete", "stop")]
+    falls += [gen.SOUNDS[n] for n in ("failed", "disconnected", "removed", "emptied")]
+    for notes in falls:
+        assert shape(notes)[0][-1] == min(shape(notes)[0])
+    pitches, steps, _gaps = shape(gen.TCP_SOUNDS["topicbottom"])
+    assert pitches[-1] > min(pitches) and steps[-1] > 0
+
+
 def test_the_check_catches_what_it_should():
     """The first set's mistake: The Chat Place's tap was QuickMail's matched, an octave apart."""
     assert alike([(88, 0.0, 1.0)], [(81, 0.0, 1.0)], NORMAL)
