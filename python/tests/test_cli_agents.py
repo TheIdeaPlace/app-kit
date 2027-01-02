@@ -867,6 +867,62 @@ def test_close_after_the_child_is_reaped_signals_nothing(monkeypatch):
         process.wait(10)
 
 
+# -- finding muse ---------------------------------------------------------------------------
+
+
+def test_find_muse_prefers_the_native_program_on_the_path(tmp_path):
+    native = str(_native(tmp_path / "muse.exe"))
+    assert cli_agents.find_muse(which=lambda n: native, native_candidates=[]) == native
+
+
+def test_find_muse_uses_the_native_program_behind_a_launcher_shim(tmp_path):
+    folder = tmp_path / "Programs" / "muse"
+    shim = folder / "muse.cmd"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    shim.write_text("@echo off\npowershell -File launcher.ps1 %*\n", encoding="utf-8")
+    native = _native(folder / "muse-bin-1.5.5-R1.exe")
+    assert cli_agents.find_muse(which=lambda n: str(shim),
+                                native_candidates=[]) == str(native)
+
+
+def test_find_muse_never_returns_a_shim_alone(tmp_path):
+    shim = tmp_path / "muse.cmd"
+    shim.write_text("@echo off\n", encoding="utf-8")
+    assert cli_agents.find_muse(which=lambda n: str(shim), native_candidates=[]) is None
+    assert cli_agents.find_muse(which=lambda n: None, native_candidates=[]) is None
+
+
+def test_muse_environment_strips_billing_keys_only():
+    env = {"META_API_KEY": "a", "MODEL_API_KEY": "b", "meta_api_key": "c", "PATH": "p"}
+    assert cli_agents.muse_child_environment(env) == {"PATH": "p"}
+    assert env["META_API_KEY"] == "a"  # the parent's environment isn't changed
+
+
+def _usage_run(stdout, stderr=""):
+    def run(cmd, **kwargs):
+        assert cmd[1] == "usage"
+        assert "META_API_KEY" not in kwargs["env"]
+        return subprocess.CompletedProcess(cmd, 0, stdout, stderr)
+    return run
+
+
+def test_muse_login_subscription():
+    status = cli_agents.check_muse_login(
+        "muse", run=_usage_run("Tier: Muse Code Everyday Usage\nWindow: 1% used\n"))
+    assert status.known and status.subscription and status.tier == "Muse Code Everyday Usage"
+
+
+def test_muse_login_api_key_is_not_a_subscription():
+    status = cli_agents.check_muse_login(
+        "muse", run=_usage_run("No subscription allowance (api_key)\n"))
+    assert status.known and status.logged_in and not status.subscription
+
+
+def test_muse_login_unrecognized_answer_is_not_known():
+    status = cli_agents.check_muse_login("muse", run=_usage_run("something new\n"))
+    assert not status.known and status.problem == cli_agents.NO_ANSWER
+
+
 def test_popen_arguments_for_this_system():
     kwargs = cli_agents.ProcessTree.popen_kwargs()
     if sys.platform == "win32":

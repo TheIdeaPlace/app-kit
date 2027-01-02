@@ -25,6 +25,23 @@ def _page(name):
 
 ANTHROPIC_NOW = _page("anthropic-pricing-2026-12-21.md")
 OPENAI_NOW = _page("openai-pricing-2026-12-14.md")
+META_NOW = _page("meta-pricing-2027-01-02.md")
+
+
+def test_meta_page_is_read():
+    page = checker.parse_meta(META_NOW)
+    assert (page["Muse Wonder"]["input"], page["Muse Wonder"]["output"]) == (D(4), D(20))
+    assert (page["Muse Spark"]["input"], page["Muse Spark"]["output"]) == (D("1.25"), D("4.25"))
+    ember11 = page["Muse Ember 1.1"]
+    assert (ember11["input"], ember11["cached_input"], ember11["output"]) == \
+        (D("0.07"), D("0.002"), D("0.35"))
+    assert ember11["long_context"] is None
+    ember10 = page["Muse Ember 1.0"]
+    assert (ember10["input"], ember10["output"]) == (D("0.10"), D("0.50"))
+    assert ember10["long_context"]["above_tokens"] == 200_000
+    assert (ember10["long_context"]["input"], ember10["long_context"]["output"]) == \
+        (D("0.30"), D("1.50"))
+    assert checker.compare("meta", page) == []
 
 
 # -- Reading the pages ----------------------------------------------------------------------

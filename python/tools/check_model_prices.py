@@ -35,6 +35,7 @@ from theideaplace_appkit.ai import prices  # noqa: E402
 
 ANTHROPIC_URL = "https://platform.claude.com/docs/en/about-claude/pricing.md"
 OPENAI_URL = "https://developers.openai.com/api/docs/pricing.md"
+META_URL = "https://dev.meta.ai/docs/pricing-rate-limits.md"
 TABLE = "python/theideaplace_appkit/ai/prices.json"
 
 #: Models on the pages the table deliberately doesn't price. Edit this, with a reason, to stop
@@ -164,6 +165,58 @@ def parse_openai(text: str) -> dict:
     return out
 
 
+def _meta_rates(chunk: str, tiered: bool) -> Optional[dict]:
+    """One Muse model's row from its pricing chunk, or None.
+
+    Simple chunks have ``Usage | Standard mode``; Ember 1.0's has a second,
+    long-context column, charged in full past 200K input tokens."""
+    rates = {f: None for f in FIELDS}
+    long = {f: None for f in FIELDS}
+    for line in chunk.splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = _cells(line)
+        if len(cells) < 2 or _is_rule(cells) or cells[0].lower() == "usage":
+            continue
+        label = cells[0].lower()
+        field = {"input": "input", "output": "output",
+                 "cached input": "cached_input"}.get(label)
+        if field is None:
+            continue
+        rates[field] = _dollars(cells[1])
+        if tiered and len(cells) > 2:
+            long[field] = _dollars(cells[2])
+    if rates["input"] is None or rates["output"] is None:
+        return None
+    has_long = tiered and long["input"] is not None and long["output"] is not None
+    return dict(rates, retired=False, long_context=dict(
+        long, above_tokens=200_000) if has_long else None)
+
+
+def parse_meta(text: str) -> dict:
+    """{page name: row} from Meta's pricing page, shaped as the other parsers give.
+
+    Wonder and Spark each have one table (Spark's covers all three versions, so
+    its page name is the family name); Ember versions have a table each, and
+    only 1.0's is tiered."""
+    out: dict = {}
+    for heading, name in (("### Muse Wonder", "Muse Wonder"),
+                          ("### Muse Spark", "Muse Spark")):
+        row = _meta_rates(_section(text, heading, "###"), tiered=False)
+        if row:
+            out[name] = row
+    ember = _section(text, "### Muse Ember", "###")
+    chunks = re.split(r"(?=Muse Ember 1\.[01]`? \()", ember)
+    for chunk in chunks:
+        match = re.search(r"Muse Ember (1\.[01])", chunk)
+        if not match:
+            continue
+        row = _meta_rates(chunk, tiered="Over 200K" in chunk)
+        if row:
+            out[f"Muse Ember {match.group(1)}"] = row
+    return out
+
+
 def _ignored(provider: str, name: str) -> str:
     for pattern, reason in IGNORE.get(provider, []):
         if pattern.search(name):
@@ -227,7 +280,7 @@ def compare(provider: str, page: dict, as_of=None) -> list:
     return findings
 
 
-_TITLES = {"anthropic": "Anthropic", "openai": "OpenAI"}
+_TITLES = {"anthropic": "Anthropic", "openai": "OpenAI", "meta": "Meta"}
 
 
 def report(results: dict, errors: list) -> str:
@@ -254,7 +307,8 @@ def report(results: dict, errors: list) -> str:
             items = [t for k, t in findings if k == kind]
             if items:
                 lines += ["", f"**{titles[kind]}**", ""] + [f"- {t}" for t in items]
-    lines += ["", "Pages checked:", f"- {ANTHROPIC_URL}", f"- {OPENAI_URL}", "",
+    lines += ["", "Pages checked:", f"- {ANTHROPIC_URL}", f"- {OPENAI_URL}",
+              f"- {META_URL}", "",
               f"To fix: update `{TABLE}` and its `checked` date. A price that is ending gets "
               "`expires`, with the price after it following in a list. A model no longer on "
               "the page that old records still need gets `kept_for_old_records`. To stop a "
@@ -274,12 +328,14 @@ def main(argv=None) -> int:
     ap.add_argument("--report", help="write the report here as well as printing it")
     ap.add_argument("--anthropic", help="read Anthropic's page from this file (testing)")
     ap.add_argument("--openai", help="read OpenAI's page from this file (testing)")
+    ap.add_argument("--meta", help="read Meta's page from this file (testing)")
     args = ap.parse_args(argv)
 
     results, errors = {}, []
     for provider, url, path, parse in (
             ("anthropic", ANTHROPIC_URL, args.anthropic, parse_anthropic),
-            ("openai", OPENAI_URL, args.openai, parse_openai)):
+            ("openai", OPENAI_URL, args.openai, parse_openai),
+            ("meta", META_URL, args.meta, parse_meta)):
         try:
             text = Path(path).read_text(encoding="utf-8") if path else _fetch(url)
             page = parse(text)

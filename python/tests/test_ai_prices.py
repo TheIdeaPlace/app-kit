@@ -22,7 +22,7 @@ PROMO_ENDS = datetime(2026, 11, 29, 10, tzinfo=timezone.utc)
 
 def test_every_price_is_whole():
     table = prices.table()
-    assert set(table) == {"anthropic", "openai"}
+    assert set(table) == {"anthropic", "openai", "meta"}
     for provider, models in table.items():
         assert models, provider
         for model, periods in models.items():
@@ -41,7 +41,7 @@ def test_every_price_is_whole():
 
 
 def test_checked_date():
-    assert prices.checked() == "2026-12-21"
+    assert prices.checked() == "2027-01-02"
 
 
 def test_claude_5_6_models():
