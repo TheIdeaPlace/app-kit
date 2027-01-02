@@ -3,7 +3,7 @@
 ``resolve_api_key(provider, store, extra_sources)`` takes the first key it finds in:
 
 1. the provider's environment variable (``ANTHROPIC_API_KEY``, ``OPENAI_API_KEY``,
-   ``OLLAMA_API_KEY``);
+   ``OLLAMA_API_KEY``, ``MODEL_API_KEY``);
 2. the app's ``SecretStore``, under the entry name in ``STORE_ENTRIES``;
 3. each of ``extra_sources`` in turn: callables the app passes for its own places, such as a
    settings file or an old key file. Each is called with one argument, this module's name for
@@ -18,6 +18,8 @@ Providers:
 - ``"openai"`` (also ``"open ai"``).
 - ``"ollama-cloud"`` (also ``"ollama.com"``): the API at ollama.com, which needs a key.
   Ollama on this computer, and Ollama's cloud models run through it, need none.
+- ``"meta"`` (also ``"muse"``): Meta's Model API, which needs a key. The ``muse`` CLI on a
+  Muse subscription needs none, and never reads this key.
 
 Every other provider (``"ollama"``, ``"claude-code"``, ``"apple"`` and the rest) needs no key,
 and ``resolve_api_key`` gives None for it, which isn't an error.
@@ -47,13 +49,14 @@ __all__ = [
 ]
 
 #: The providers that need a key, in the order a settings screen lists them.
-PROVIDERS = ("anthropic", "openai", "ollama-cloud")
+PROVIDERS = ("anthropic", "openai", "ollama-cloud", "meta")
 
 #: Provider -> its environment variable.
 ENV_VARS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
     "ollama-cloud": "OLLAMA_API_KEY",
+    "meta": "MODEL_API_KEY",
 }
 
 #: Provider -> the name its key is kept under in a SecretStore. Image Description Toolkit's
@@ -62,6 +65,7 @@ STORE_ENTRIES = {
     "anthropic": "claude",
     "openai": "openai",
     "ollama-cloud": "ollama.com",
+    "meta": "muse",
 }
 
 _ALIASES = {
@@ -73,6 +77,9 @@ _ALIASES = {
     "ollama-cloud": "ollama-cloud",
     "ollama.com": "ollama-cloud",
     "ollama_com": "ollama-cloud",
+    "meta": "meta",
+    "muse": "meta",
+    "meta ai": "meta",
 }
 
 ExtraSource = Union[Callable[[str], Optional[str]], Tuple[str, Callable[[str], Optional[str]]]]
@@ -147,6 +154,8 @@ _SHAPES = {
     "openai": re.compile(r"sk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}"),
     # Ollama doesn't publish a shape for its keys: anything long enough, with no spaces.
     "ollama-cloud": re.compile(r"[A-Za-z0-9_.\-]{20,300}"),
+    # Meta's keys start LLM_ (older ones LLM|<id>|<secret>).
+    "meta": re.compile(r"LLM[_|][A-Za-z0-9_|.\-]{16,300}"),
 }
 
 

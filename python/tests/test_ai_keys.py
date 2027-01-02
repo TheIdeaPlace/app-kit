@@ -43,9 +43,26 @@ def test_providers_needing_no_key(provider):
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "claude", "Claude", " ANTHROPIC ", "openai",
-                                      "OpenAI", "open ai", "ollama-cloud", "ollama.com"])
+                                      "OpenAI", "open ai", "ollama-cloud", "ollama.com",
+                                      "meta", "muse", "Muse"])
 def test_providers_needing_a_key(provider):
     assert keys.requires_api_key(provider)
+
+
+def test_meta_reads_model_api_key_and_its_entry(monkeypatch):
+    monkeypatch.setenv("MODEL_API_KEY", "from-env")
+    store = FakeStore({"muse": "from-store"})
+    assert keys.resolve_api_key("muse", store) == "from-env"
+    monkeypatch.delenv("MODEL_API_KEY")
+    assert keys.resolve_api_key("meta", store) == "from-store"
+    assert keys.key_source("muse", store) == "credential store"
+
+
+def test_meta_key_shape():
+    assert keys.looks_like_key("meta", "LLM_4691303784484320_abcdef123456")
+    assert keys.looks_like_key("muse", "LLM|1839684527616160|secretsecret")
+    for text in ("", "LLM_", "LLM_short", "sk-ant-api03-aaaaaaaaaaaaaaaaaaaa", None):
+        assert not keys.looks_like_key("meta", text)
 
 
 @pytest.mark.parametrize("spelling, name", [("Claude", "anthropic"), ("anthropic", "anthropic"),
@@ -57,14 +74,14 @@ def test_canonical(spelling, name):
 
 def test_env_var_names_are_image_description_toolkits():
     assert keys.ENV_VARS == {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY",
-                             "ollama-cloud": "OLLAMA_API_KEY"}
+                             "ollama-cloud": "OLLAMA_API_KEY", "meta": "MODEL_API_KEY"}
 
 
 def test_store_entries_are_image_description_toolkits():
     """IDT keeps its keys in Credential Manager as "Image Description Toolkit/claude",
-    ".../openai" and ".../ollama.com"; these names keep them readable."""
+    ".../openai", ".../ollama.com" and ".../muse"; these names keep them readable."""
     assert keys.STORE_ENTRIES == {"anthropic": "claude", "openai": "openai",
-                                  "ollama-cloud": "ollama.com"}
+                                  "ollama-cloud": "ollama.com", "meta": "muse"}
 
 
 # -- The order ------------------------------------------------------------------------------

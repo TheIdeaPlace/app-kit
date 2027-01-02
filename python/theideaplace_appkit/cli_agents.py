@@ -1,7 +1,7 @@
-"""Running the ``claude`` and ``codex`` command-line tools on the person's subscription.
+"""Running the ``claude``, ``codex`` and ``muse`` command-line tools on the person's subscription.
 
-Apps that hand work to Claude Code or Codex run their command-line programs, signed in with
-the person's own Claude or ChatGPT account. Doing that safely takes four things, all here:
+Apps that hand work to Claude Code, Codex or Muse run their command-line programs, signed in
+with the person's own Claude, ChatGPT or Meta account. Doing that safely takes four things, all here:
 
 * **Finding the real program.** Only a native executable is ever returned, never a ``.cmd``,
   ``.bat`` or ``.ps1`` shim (Windows runs those through cmd.exe, which re-reads the command
@@ -671,6 +671,153 @@ def check_codex_login(executable: Optional[str] = None, run=subprocess.run,
     said = lines[-1].split(" - ", 1)[0].strip()[:200] if lines else ""
     return CodexLoginStatus(False, executable=executable, problem=NO_ANSWER,
                             detail=said or f"exit code {out.returncode}")
+
+
+# -- Finding muse ---------------------------------------------------------------------------
+
+def muse_native_candidates() -> List[Path]:
+    """Where the native ``muse`` is when it isn't on the PATH, in the order looked in.
+
+    Windows: the installer's folder under ``%LOCALAPPDATA%\\Programs\\muse`` (the newest
+    ``muse-bin-*.exe`` first). Elsewhere the usual bins. A desktop-launched app doesn't get
+    the shell's PATH, so these are looked in by name, as for ``claude``."""
+    home = Path.home()
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")
+        folder = Path(local) / "Programs" / "muse"
+        try:
+            bins = sorted((p for p in folder.glob("muse-bin-*.exe") if p.is_file()),
+                          reverse=True)
+        except OSError:
+            bins = []
+        return bins + [folder / "muse.exe"]
+    if sys.platform == "darwin":
+        return [home / ".local" / "bin" / "muse",
+                Path("/opt/homebrew/bin/muse"), Path("/usr/local/bin/muse")]
+    return [home / ".local" / "bin" / "muse", Path("/usr/local/bin/muse"),
+            Path("/home/linuxbrew/.linuxbrew/bin/muse"), Path("/usr/bin/muse")]
+
+
+def _muse_behind_shim(script: str) -> Optional[str]:
+    """The native ``muse-bin-*.exe`` beside a ``muse.cmd`` launcher shim, or None.
+
+    The shim runs a PowerShell launcher script, which cmd.exe would re-read; the native
+    program it launches takes its arguments as they are, so it is started directly."""
+    folder = Path(script).parent
+    try:
+        bins = sorted((p for p in folder.glob("muse-bin-*.exe") if p.is_file()),
+                      reverse=True)
+    except OSError:
+        return None
+    for candidate in bins:
+        if is_native_program(str(candidate)):
+            return str(candidate)
+    return None
+
+
+def find_muse(which=None, native_candidates=None) -> Optional[str]:
+    """The native ``muse`` program, or None. The one on the PATH is used if it's a native
+    program; a ``muse.cmd`` / ``.bat`` / ``.ps1`` shim is never run — the native program
+    beside it is used instead. Otherwise the folders in ``muse_native_candidates`` are
+    looked in. ``which`` and ``native_candidates`` are for tests."""
+    import shutil
+
+    which = which or shutil.which
+    if native_candidates is None:
+        native_candidates = muse_native_candidates()
+    found = which("muse")
+    if found and is_native_program(found):
+        return found
+    if found and found.lower().endswith(SCRIPT_SUFFIXES):
+        native = _muse_behind_shim(found)
+        if native:
+            return native
+    for candidate in native_candidates:
+        if is_native_program(str(candidate)):
+            return str(candidate)
+    return None
+
+
+# -- Muse child environment -----------------------------------------------------------------
+
+#: Would take a ``muse`` run off the subscription login: the Model API key. ``META_API_KEY``
+#: always wins over the account login in the CLI, and ``MODEL_API_KEY`` is the same key
+#: under the API's name, so both go.
+MUSE_BILLING_VARS = frozenset({"META_API_KEY", "MODEL_API_KEY"})
+
+
+def muse_child_environment(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """The environment for a ``muse`` child: ``env`` (``os.environ`` by default) without
+    ``MUSE_BILLING_VARS``, matched case-insensitively. PATH and HOME are kept so the CLI
+    finds its login. ``env`` itself isn't changed."""
+    source = os.environ if env is None else env
+    return {key: value for key, value in source.items()
+            if key.upper() not in MUSE_BILLING_VARS}
+
+
+# -- Muse sign-in ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MuseLoginStatus:
+    """What ``muse usage`` said.
+
+    ``known`` is False when Muse couldn't be asked or its answer wasn't recognized;
+    ``problem`` then is one of ``MISSING``, ``TIMED_OUT``, ``NOT_STARTED`` or
+    ``NO_ANSWER``, and ``detail`` holds what it printed or the error. ``tier`` is the
+    subscription plan name ("Muse Code Everyday Usage"), or "" on pay-as-you-go."""
+
+    known: bool
+    logged_in: bool = False
+    tier: str = ""
+    text: str = ""
+    executable: str = ""
+    problem: str = ""
+    detail: str = ""
+
+    @property
+    def subscription(self) -> bool:
+        """Signed in on a Muse subscription, not an API key."""
+        return self.logged_in and bool(self.tier)
+
+
+def check_muse_login(executable: Optional[str] = None, run=subprocess.run,
+                     timeout: float = 30) -> MuseLoginStatus:
+    """Ask ``muse usage`` how Muse is signed in. It prints "Tier: ..." with window and
+    weekly allowance lines on a subscription, and "No subscription allowance (api_key)"
+    when an API key (from the environment or ``muse auth set``) is in charge — the CLI
+    states that ``META_API_KEY`` always takes priority over the account login. Measured
+    with Muse 1.5. The child gets ``muse_child_environment()``, so an API key in the
+    caller's environment can't shadow the login this checks. ``executable`` defaults to
+    ``find_muse()``; ``run`` is for tests."""
+    executable = executable or find_muse()
+    if not executable:
+        return MuseLoginStatus(False, problem=MISSING)
+    try:
+        out = run([executable, "usage"], capture_output=True, text=True,
+                  encoding="utf-8", errors="replace", timeout=timeout,
+                  env=muse_child_environment(), creationflags=hidden_window_flags())
+    except subprocess.TimeoutExpired:
+        return MuseLoginStatus(False, executable=executable, problem=TIMED_OUT,
+                               detail=f"{timeout:g} seconds")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return MuseLoginStatus(False, executable=executable, problem=NOT_STARTED,
+                               detail=str(exc))
+    lines = [line.strip() for line in
+             _plain((out.stdout or "") + "\n" + (out.stderr or "")).replace("\ufeff", "")
+             .splitlines() if line.strip()]
+    for line in lines:
+        lowered = line.lower()
+        if lowered.startswith("tier:"):
+            tier = line.split(":", 1)[1].strip()
+            return MuseLoginStatus(True, True, tier, line[:200], executable)
+        if "no subscription allowance" in lowered:
+            # An API key is in charge (environment or stored): not a subscription.
+            return MuseLoginStatus(True, True, "", line[:200], executable)
+        if "not logged in" in lowered or "not signed in" in lowered:
+            return MuseLoginStatus(True, False, "", line[:200], executable)
+    said = lines[-1][:200] if lines else ""
+    return MuseLoginStatus(False, executable=executable, problem=NO_ANSWER,
+                           detail=said or f"exit code {out.returncode}")
 
 
 # -- Process tree ---------------------------------------------------------------------------
